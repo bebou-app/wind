@@ -1570,3 +1570,356 @@ fn badgir_9x16_cools_scholar_room_with_solid_ground() {
     }
     assert!(ground_cells > 10_000, "Expected substantial solid ground slab below y=0.685");
 }
+
+#[test]
+fn freezer_duel_9x16_upright_dumps_cold_while_chest_traps_it() {
+    let mut s = FluidSolver::new(144, 256);
+    s.clear_walls();
+    s.set_solid_ground_y(0.702);
+    s.env.domain_width_m = 5.5;
+    s.env.outdoor_temp = 22.0;
+    s.env.outdoor_rh = 48.0;
+    s.env.wind_speed = 0.0;
+    s.env.vorticity = 0.95;
+    s.env.insulation = 0.97;
+    s.env.gravity_mode = true;
+    s.env.thermal_speed = 0.9;
+
+    let walls: &[(f32, f32, f32, f32, f32)] = &[
+        (0.13, 0.222, 0.87, 0.222, 2.0),
+        (0.13, 0.222, 0.13, 0.436, 2.0),
+        (0.87, 0.222, 0.87, 0.436, 2.0),
+        (0.13, 0.436, 0.87, 0.436, 2.2),
+        (0.0, 0.46, 1.0, 0.46, 3.0),
+        (0.13, 0.482, 0.87, 0.482, 2.0),
+        (0.13, 0.482, 0.13, 0.70, 2.0),
+        (0.87, 0.482, 0.87, 0.70, 2.0),
+        (0.13, 0.70, 0.87, 0.70, 2.2),
+        (0.165, 0.254, 0.355, 0.254, 1.8),
+        (0.165, 0.254, 0.165, 0.434, 1.8),
+        (0.165, 0.434, 0.355, 0.434, 1.8),
+        (0.355, 0.254, 0.355, 0.434, 1.8),
+        (0.195, 0.605, 0.195, 0.696, 1.8),
+        (0.54, 0.605, 0.54, 0.696, 1.8),
+        (0.195, 0.696, 0.54, 0.696, 1.8),
+        (0.195, 0.605, 0.54, 0.605, 1.8),
+    ];
+    for &(x0, y0, x1, y1, r) in walls {
+        s.paint_wall_segment(x0, y0, x1, y1, r, true);
+    }
+
+    let make_fixtures = |open: f32, evap_pwr: f32| -> Vec<Fixture> {
+        vec![
+            Fixture {
+                id: 1,
+                kind: FixtureKind::Door,
+                x: 0.355,
+                y: 0.344,
+                width: 0.255,
+                height: 0.03,
+                angle: std::f32::consts::FRAC_PI_2,
+                enabled: true,
+                open_ratio: open,
+                target_temp: 22.0,
+                power: 1.0,
+                ac_mode: AcMode::Cool,
+                auto_swing: false,
+            },
+            Fixture {
+                id: 2,
+                kind: FixtureKind::FloorHeat,
+                x: 0.205,
+                y: 0.344,
+                width: 0.06,
+                height: 0.15,
+                angle: 0.0,
+                enabled: true,
+                open_ratio: 1.0,
+                target_temp: -18.0,
+                power: evap_pwr,
+                ac_mode: AcMode::Cool,
+                auto_swing: false,
+            },
+            Fixture {
+                id: 3,
+                kind: FixtureKind::Door,
+                x: 0.367,
+                y: 0.605,
+                width: 0.31,
+                height: 0.03,
+                angle: 0.0,
+                enabled: true,
+                open_ratio: open,
+                target_temp: 22.0,
+                power: 1.0,
+                ac_mode: AcMode::Cool,
+                auto_swing: false,
+            },
+            Fixture {
+                id: 4,
+                kind: FixtureKind::FloorHeat,
+                x: 0.367,
+                y: 0.678,
+                width: 0.31,
+                height: 0.03,
+                angle: 0.0,
+                enabled: true,
+                open_ratio: 1.0,
+                target_temp: -18.0,
+                power: evap_pwr,
+                ac_mode: AcMode::Cool,
+                auto_swing: false,
+            },
+        ]
+    };
+
+    // Pre-chill both closed freezers symmetrically to -18C
+    s.set_fixtures(vec![
+        Fixture { id: 1, kind: FixtureKind::Door, x: 0.355, y: 0.344, width: 0.255, height: 0.03, angle: std::f32::consts::FRAC_PI_2, enabled: true, open_ratio: 0.0, target_temp: 22.0, power: 1.0, ac_mode: AcMode::Cool, auto_swing: false },
+        Fixture { id: 2, kind: FixtureKind::FloorHeat, x: 0.26, y: 0.344, width: 0.16, height: 0.15, angle: 0.0, enabled: true, open_ratio: 1.0, target_temp: -18.0, power: 2.8, ac_mode: AcMode::Cool, auto_swing: false },
+        Fixture { id: 3, kind: FixtureKind::Door, x: 0.367, y: 0.605, width: 0.31, height: 0.03, angle: 0.0, enabled: true, open_ratio: 0.0, target_temp: 22.0, power: 1.0, ac_mode: AcMode::Cool, auto_swing: false },
+        Fixture { id: 4, kind: FixtureKind::FloorHeat, x: 0.367, y: 0.652, width: 0.31, height: 0.075, angle: 0.0, enabled: true, open_ratio: 1.0, target_temp: -18.0, power: 2.8, ac_mode: AcMode::Cool, auto_swing: false },
+    ]);
+    s.reset_fields(22.0, 48.0);
+    for _ in 0..160 {
+        s.step(1.0 / 60.0);
+    }
+    let a0 = s.sample_point(0.275, 0.344)[3];
+    let b0 = s.sample_point(0.367, 0.652)[3];
+    // Open both doors simultaneously with equal real plugged-in evaporator power (0.65)
+    s.set_fixtures(make_fixtures(1.0, 0.65));
+    for _ in 0..720 {
+        s.step(1.0 / 60.0);
+    }
+    let a1 = s.sample_point(0.275, 0.344)[3];
+    let a_flr = s.sample_point(0.47, 0.418)[3];
+    let b1 = s.sample_point(0.367, 0.652)[3];
+    let b_flr = s.sample_point(0.62, 0.678)[3];
+    eprintln!(
+        "freezer_duel_9x16: pre(A={a0:.1}C, B={b0:.1}C) -> open12s(A={a1:.1}C flrA={a_flr:.1}C | B={b1:.1}C flrB={b_flr:.1}C)"
+    );
+    assert!(a0 < -15.0 && b0 < -15.0, "Both freezers should pre-chill near -18C: A={a0:.1}, B={b0:.1}");
+    assert!(
+        a1 > b1 + 10.0,
+        "Upright freezer A should lose far more cold air than chest freezer B: A={a1:.1}C vs B={b1:.1}C"
+    );
+    assert!(
+        a_flr < b_flr - 3.0,
+        "Kitchen A floor should get chilled by sinking cold waterfall vs Kitchen B floor: {a_flr:.1}C vs {b_flr:.1}C"
+    );
+}
+
+#[test]
+fn ceiling_fan_9x16_winter_reverse_warms_sofa_and_cuts_draft() {
+    let mut s = FluidSolver::new(144, 256);
+    s.clear_walls();
+    s.set_solid_ground_y(0.68);
+    s.env.domain_width_m = 6.0;
+    s.env.outdoor_temp = 0.0;
+    s.env.outdoor_rh = 60.0;
+    s.env.wind_speed = 0.0;
+    s.env.vorticity = 1.9;
+    s.env.insulation = 0.88;
+    s.env.gravity_mode = true;
+    s.env.thermal_speed = 1.75;
+
+    for &(x0, y0, x1, y1) in &[
+        (0.125, 0.34, 0.875, 0.34),
+        (0.125, 0.68, 0.875, 0.68),
+        (0.125, 0.34, 0.125, 0.68),
+        (0.875, 0.34, 0.875, 0.68),
+    ] {
+        s.paint_wall_segment(x0, y0, x1, y1, 2.0, true);
+    }
+
+    let make_fixtures = |fan_angle: f32, fan_power: f32, fan_on: bool| -> Vec<Fixture> {
+        vec![
+            Fixture {
+                id: 1,
+                kind: FixtureKind::Ac,
+                x: 0.50,
+                y: 0.43,
+                width: 0.30,
+                height: 0.025,
+                angle: fan_angle,
+                enabled: fan_on,
+                open_ratio: 1.0,
+                target_temp: 20.0,
+                power: fan_power,
+                ac_mode: AcMode::Fan,
+                auto_swing: false,
+            },
+            Fixture {
+                id: 2,
+                kind: FixtureKind::Heater,
+                x: 0.255,
+                y: 0.63,
+                width: 0.12,
+                height: 0.03,
+                angle: 0.0,
+                enabled: true,
+                open_ratio: 1.0,
+                target_temp: 39.0,
+                power: 1.25,
+                ac_mode: AcMode::Heat,
+                auto_swing: false,
+            },
+            Fixture {
+                id: 3,
+                kind: FixtureKind::Window,
+                x: 0.875,
+                y: 0.522,
+                width: 0.20,
+                height: 0.03,
+                angle: std::f32::consts::FRAC_PI_2,
+                enabled: true,
+                open_ratio: 0.0,
+                target_temp: 0.0,
+                power: 1.0,
+                ac_mode: AcMode::Cool,
+                auto_swing: false,
+            },
+        ]
+    };
+
+    // Warmup radiator first to build ceiling heat layer, then run Summer Mode (strong downward blast)
+    s.set_fixtures(make_fixtures(std::f32::consts::FRAC_PI_2, 3.6, false));
+    s.reset_fields(17.0, 48.0);
+    for _ in 0..240 {
+        s.step(1.0 / 60.0);
+    }
+    s.set_fixtures(make_fixtures(std::f32::consts::FRAC_PI_2, 3.6, true));
+    for _ in 0..360 {
+        s.step(1.0 / 60.0);
+    }
+    let ceil_sum = s.sample_point(0.50, 0.372);
+    let sofa_sum = s.sample_point(0.455, 0.615);
+
+    // Flip to Winter Mode (gentle upward pull on low)
+    s.set_fixtures(make_fixtures(-std::f32::consts::FRAC_PI_2, 1.5, true));
+    for _ in 0..600 {
+        s.step(1.0 / 60.0);
+    }
+    let ceil_win = s.sample_point(0.50, 0.372);
+    let sofa_win = s.sample_point(0.455, 0.615);
+    let wall_r = s.sample_point(0.81, 0.49);
+    eprintln!(
+        "ceiling_fan_9x16: summer(ceil={:.1}C, sofa={:.1}C spd={:.2}m/s) -> winter(ceil={:.1}C, sofa={:.1}C spd={:.2}m/s, wallR={:.1}C)",
+        ceil_sum[3], sofa_sum[3], sofa_sum[2],
+        ceil_win[3], sofa_win[3], sofa_win[2], wall_r[3]
+    );
+    assert!(
+        sofa_win[3] > sofa_sum[3] + 1.5,
+        "Winter reverse mode should warm the sofa: {:.1}C -> {:.1}C",
+        sofa_sum[3],
+        sofa_win[3]
+    );
+    assert!(
+        sofa_win[2] < sofa_sum[2] * 0.75,
+        "Winter reverse mode should significantly cut chilly draft speed on the sofa: {:.2} -> {:.2} m/s",
+        sofa_sum[2],
+        sofa_win[2]
+    );
+}
+
+#[test]
+fn air_curtain_9x16_blocks_outdoor_heat_with_doors_wide_open() {
+    let mut s = FluidSolver::new(144, 256);
+    s.clear_walls();
+    s.set_solid_ground_y(0.718);
+    s.env.domain_width_m = 6.5;
+    s.env.outdoor_temp = 38.0;
+    s.env.outdoor_rh = 42.0;
+    s.env.wind_speed = 1.0;
+    s.env.wind_angle = 0.0;
+    s.env.vorticity = 0.85;
+    s.env.insulation = 0.98;
+    s.env.gravity_mode = true;
+    s.env.thermal_speed = 1.15;
+
+    for &(x0, y0, x1, y1, th) in &[
+        // Store A (TOP: u 0.34..0.885, v 0.195..0.442)
+        (0.34, 0.195, 0.885, 0.195, 2.4),
+        (0.885, 0.195, 0.885, 0.442, 2.4),
+        (0.34, 0.195, 0.34, 0.442, 2.2),
+        (0.02, 0.442, 0.98, 0.442, 2.4),
+        // Thick triple-layer insulated inter-floor slab separating A and B
+        (0.02, 0.451, 0.98, 0.451, 3.0),
+        (0.02, 0.463, 0.98, 0.463, 3.0),
+        (0.02, 0.474, 0.98, 0.474, 3.0),
+        // Store B (BOTTOM: u 0.34..0.885, v 0.480..0.710)
+        (0.34, 0.480, 0.885, 0.480, 2.4),
+        (0.885, 0.480, 0.885, 0.710, 2.4),
+        (0.34, 0.480, 0.34, 0.710, 2.2),
+        (0.02, 0.710, 0.98, 0.710, 2.4),
+    ] {
+        s.paint_wall_segment(x0, y0, x1, y1, th, true);
+    }
+
+    let make_fx = |open: f32| {
+        vec![
+            Fixture {
+                id: 1,
+                kind: FixtureKind::Door,
+                x: 0.34,
+                y: 0.355,
+                width: 0.30,
+                height: 0.03,
+                angle: std::f32::consts::FRAC_PI_2,
+                enabled: true,
+                open_ratio: open,
+                target_temp: 38.0,
+                power: 1.0,
+                ac_mode: AcMode::Cool,
+                auto_swing: false,
+            },
+            Fixture {
+                id: 2,
+                kind: FixtureKind::Door,
+                x: 0.34,
+                y: 0.625,
+                width: 0.295,
+                height: 0.03,
+                angle: std::f32::consts::FRAC_PI_2,
+                enabled: true,
+                open_ratio: open,
+                target_temp: 38.0,
+                power: 1.0,
+                ac_mode: AcMode::Cool,
+                auto_swing: false,
+            },
+            Fixture {
+                id: 3,
+                kind: FixtureKind::Ac,
+                x: 0.362,
+                y: 0.544,
+                width: 0.10,
+                height: 0.03,
+                angle: std::f32::consts::FRAC_PI_2 + 0.18,
+                enabled: true,
+                open_ratio: 1.0,
+                target_temp: 20.0,
+                power: 6.0,
+                ac_mode: AcMode::Fan,
+                auto_swing: false,
+            },
+        ]
+    };
+
+    s.set_fixtures(make_fx(0.0));
+    s.reset_fields(20.0, 48.0);
+    for _ in 0..90 {
+        s.step(1.0 / 60.0);
+    }
+    s.set_fixtures(make_fx(1.0));
+    for _ in 0..1440 {
+        s.step(1.0 / 60.0);
+    }
+    let a_end = s.sample_point(0.61, 0.34)[3];
+    let b_end = s.sample_point(0.61, 0.61)[3];
+    eprintln!("air_curtain_9x16 (24s open): Store A={a_end:.1}C vs Store B={b_end:.1}C (delta={:.1}C)", a_end - b_end);
+    assert!(
+        a_end > 31.0 && b_end < 25.0 && a_end > b_end + 8.0,
+        "Uncooled air curtain should keep Store B far cooler than Store A: A={a_end:.1}C vs B={b_end:.1}C"
+    );
+}

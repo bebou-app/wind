@@ -351,6 +351,7 @@ function parseUrlBootstrap() {
     Number.isFinite(tMinRaw) && Number.isFinite(tMaxRaw) && tMaxRaw > tMinRaw
       ? [tMinRaw, tMaxRaw]
       : null;
+  const hideGizmos = params.get('gizmos') === '0';
   return {
     preset,
     gridDims: resolveGridDims(params, preset),
@@ -360,14 +361,14 @@ function parseUrlBootstrap() {
     inspectorOpen: params.get('panel') !== '0',
     paused: params.get('paused') === '1',
     showChrome: params.get('chrome') !== '0',
-    showPills: params.get('pills') !== '0',
+    showPills: !hideGizmos && params.get('pills') !== '0',
     pillScale,
-    showLabels: params.get('labels') !== '0',
+    showLabels: !hideGizmos && params.get('labels') !== '0',
     backdropUrl,
     wallVisibility,
     fieldOpacity,
-    showFixtures: params.get('fixtures') !== '0',
-    showDecor: params.get('decor') !== '0',
+    showFixtures: !hideGizmos && params.get('fixtures') !== '0',
+    showDecor: !hideGizmos && params.get('decor') !== '0',
     fixedTempRange,
     units,
     fxPreset,

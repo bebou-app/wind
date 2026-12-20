@@ -1095,15 +1095,35 @@ impl FluidSolver {
                         continue;
                     }
                     let (x0, y0, x1, y1) = f.obb_bounds_grid(nx, ny);
-                    let target = f.target_temp.clamp(21.0, 52.0);
-                    let pwr = f.power.clamp(0.15, 2.5);
-                    let bs = (1.15 * dt * t_scale * pwr).min(0.32);
+                    let is_cool_plate = f.ac_mode == AcMode::Cool;
+                    let target = if is_cool_plate {
+                        f.target_temp.clamp(-24.0, 20.0)
+                    } else {
+                        f.target_temp.clamp(21.0, 52.0)
+                    };
+                    let pwr = f.power.clamp(0.15, 3.0);
+                    let bs = if is_cool_plate {
+                        (3.6 * dt * t_scale * pwr).min(0.68)
+                    } else {
+                        (1.15 * dt * t_scale * pwr).min(0.32)
+                    };
 
                     for y in y0..=y1 {
                         let row = y * nx;
                         for x in x0..=x1 {
                             let idx = row + x;
                             if self.solid[idx] == 1 || !f.contains_grid_cell(x, y, nx, ny) {
+                                continue;
+                            }
+                            if is_cool_plate {
+                                // Evaporator / chilled liner cools interior air cleanly so real Boussinesq
+                                // gravity drives sinking cold plumes without artificial jets.
+                                if self.temp[idx] > target {
+                                    self.temp[idx] += (target - self.temp[idx]) * bs;
+                                }
+                                let cold_w = saturation_humidity_ratio(target.max(-18.0)) * 0.75;
+                                self.hum_w[idx] = self.hum_w[idx].min(cold_w);
+                                self.smoke[idx] = (self.smoke[idx] + 0.65 * dt * pwr).min(0.88);
                                 continue;
                             }
                             // Gentle, uniform radiant warming across the oriented floor/wall zone
@@ -1450,21 +1470,60 @@ impl FluidSolver {
         };
 
         if self.env.gravity_mode {
-            // Vertical cross-section mode: warm & humid air rises (-y), cold air sinks (+y)
+            // Vertical cross-section mode: warm & humid air rises (-y), cold air sinks (+y).
+            // Subtract the exact hydrostatic mean per contiguous horizontal air span [x0..x1]
+            // (a horizontally uniform layer bounded by walls is a pure gradient with zero curl,
+            // absorbed 100% by hydrostatic pressure — eliminating collocated-grid downward leak
+            // inside stably stratified cold pools like open-top chest freezers while preserving
+            // full baroclinic gravity currents wherever warm & cold air meet horizontally!).
             let beta_t = 0.24;
             let beta_w = 0.018;
             for y in 1..ny - 1 {
                 let row = y * nx;
-                for x in 1..nx - 1 {
-                    let idx = row + x;
-                    if self.solid[idx] == 1 {
+                let mut x = 1usize;
+                while x < nx - 1 {
+                    if self.solid[row + x] == 1 {
+                        x += 1;
                         continue;
                     }
-                    let dt_c = self.temp[idx] - t_ref;
-                    let dw = self.hum_w[idx] - 9.0;
-                    // +y is down in screen coords, so positive delta-T pushes in -y (upward!)
-                    let ay = -(beta_t * dt_c + beta_w * dw);
-                    self.v[idx] = (self.v[idx] + ay * dt).clamp(-MAX_VEL, MAX_VEL);
+                    let span_start = x;
+                    let mut sum_t = 0.0f32;
+                    let mut sum_w = 0.0f32;
+                    let mut count = 0usize;
+                    while x < nx - 1 && self.solid[row + x] == 0 {
+                        let idx = row + x;
+                        sum_t += self.temp[idx];
+                        sum_w += self.hum_w[idx];
+                        count += 1;
+                        x += 1;
+                    }
+                    let span_end = x;
+                    let inv_c = 1.0 / (count.max(1) as f32);
+                    let mean_t = sum_t * inv_c;
+                    let mean_w = sum_w * inv_c;
+                    // Subtract horizontal hydrostatic mean ONLY for bounded dense cold pools
+                    // (mean_t < t_ref - 1.5), eliminating collocated-grid downward leakage inside
+                    // open-top cold basins (like chest freezers) while preserving exact classic
+                    // thermal plume buoyancy for all warm-heated rooms (Pantheon, Castle, Radiator).
+                    let open_edge = span_start <= 1 || span_end >= nx - 1;
+                    let ref_t = if !open_edge && mean_t < t_ref - 1.5 {
+                        mean_t
+                    } else {
+                        t_ref
+                    };
+                    let ref_w = if !open_edge && mean_t < t_ref - 1.5 {
+                        mean_w
+                    } else {
+                        9.0
+                    };
+                    for sx in span_start..span_end {
+                        let idx = row + sx;
+                        let dt_c = self.temp[idx] - ref_t;
+                        let dw = self.hum_w[idx] - ref_w;
+                        // +y is down in screen coords, so positive delta-T pushes in -y (upward!)
+                        let ay = -(beta_t * dt_c + beta_w * dw);
+                        self.v[idx] = (self.v[idx] + ay * dt).clamp(-MAX_VEL, MAX_VEL);
+                    }
                 }
             }
         } else {

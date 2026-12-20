@@ -137,7 +137,7 @@ impl WindEngine {
                 angle: data[o + 6],
                 enabled: data[o + 7] > 0.5,
                 open_ratio: data[o + 8].clamp(0.0, 1.0),
-                target_temp: data[o + 9].clamp(8.0, 120.0),
+                target_temp: data[o + 9].clamp(-24.0, 120.0),
                 power: data[o + 10].clamp(0.05, 8.0),
                 ac_mode: AcMode::from_u8(mode_bits & 0x0F),
                 auto_swing: (mode_bits & 16) != 0,

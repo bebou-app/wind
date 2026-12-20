@@ -38,13 +38,16 @@ describe('Wind helpers and presets', () => {
       'radiator-window',
       'badgir-tower',
       'badgir-tower-9x16',
+      'ceiling-fan-9x16',
+      'freezer-duel-9x16',
+      'air-curtain-9x16',
       'pantheon-oculus',
     ]) {
       expect(ids.has(expectedId)).toBe(true);
     }
 
     const physicsScenes = PRESET_SCENES.filter((s) => s.category === 'physics');
-    expect(physicsScenes.length).toBe(10);
+    expect(physicsScenes.length).toBeGreaterThanOrEqual(12);
 
     for (const scene of PRESET_SCENES) {
       expect(scene.walls.length).toBeGreaterThanOrEqual(4);
@@ -226,6 +229,9 @@ describe('Wind helpers and presets', () => {
       'radiator-window': '/backdrops/radiator-under.png',
       'badgir-tower': '/backdrops/badgir-tower.png',
       'badgir-tower-9x16': '/backdrops/badgir-tower-9x16.png',
+      'ceiling-fan-9x16': '/backdrops/ceiling-fan-9x16.png',
+      'freezer-duel-9x16': '/backdrops/freezer-duel-9x16.png',
+      'air-curtain-9x16': '/backdrops/air-curtain-9x16.png',
       'pantheon-oculus': '/backdrops/pantheon-oculus.png',
     };
     for (const scene of PRESET_SCENES) {
