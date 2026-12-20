@@ -75,6 +75,7 @@ interface PendingSceneBoot {
   fixtures: Fixture[];
   probes: SensorProbe[];
   solidGroundY: number;
+  solidCeilingY: number;
   prewarmSec: number;
 }
 
@@ -876,12 +877,14 @@ export function WindStudio() {
       nextFixtures: Fixture[],
       resetFluid: boolean,
       keepImportedImage = false,
-      solidGroundY = 1.0
+      solidGroundY = 1.0,
+      solidCeilingY = 0.0
     ) => {
       const eng = engineRef.current;
       if (!eng) return;
       eng.setEnvironment(nextEnv);
       eng.setSolidGroundY(solidGroundY);
+      eng.setSolidCeilingY(solidCeilingY);
       if (keepImportedImage && importedImageRef.current) {
         const src = importedImageRef.current;
         const cfg = stateRef.current.importConfig;
@@ -971,6 +974,7 @@ export function WindStudio() {
       setSelectedId(nextSelected);
       stateRef.current.selectedId = nextSelected;
       const nextSolidGroundY = preset.solidGroundY ?? 1.0;
+      const nextSolidCeilingY = preset.solidCeilingY ?? 0.0;
       const targetDims = gridDimsForAspect(preset.aspect === '9:16' ? '9:16' : '16:10');
       if (
         targetDims.nx !== gridDimsRef.current.nx ||
@@ -982,6 +986,7 @@ export function WindStudio() {
           fixtures: nextFixtures,
           probes: nextProbes,
           solidGroundY: nextSolidGroundY,
+          solidCeilingY: nextSolidCeilingY,
           prewarmSec: 0,
         };
         gridDimsRef.current = targetDims;
@@ -991,7 +996,7 @@ export function WindStudio() {
           gridDimsRef.current = targetDims;
           setGridDims(targetDims);
         }
-        syncSceneToEngine(nextEnv, nextWalls, nextFixtures, true, false, nextSolidGroundY);
+        syncSceneToEngine(nextEnv, nextWalls, nextFixtures, true, false, nextSolidGroundY, nextSolidCeilingY);
       }
       if (updateUrl && typeof window !== 'undefined') {
         const url = new URL(window.location.href);
@@ -1050,6 +1055,7 @@ export function WindStudio() {
       setSelectedId(nextSelected);
       stateRef.current.selectedId = nextSelected;
       const nextSolidGroundY = scene.solidGroundY ?? 1.0;
+      const nextSolidCeilingY = scene.solidCeilingY ?? 0.0;
       const targetDims = gridDimsForAspect(scene.aspect === '9:16' ? '9:16' : '16:10');
       if (
         targetDims.nx !== gridDimsRef.current.nx ||
@@ -1061,6 +1067,7 @@ export function WindStudio() {
           fixtures: nextFixtures,
           probes: nextProbes,
           solidGroundY: nextSolidGroundY,
+          solidCeilingY: nextSolidCeilingY,
           prewarmSec: 0,
         };
         gridDimsRef.current = targetDims;
@@ -1070,7 +1077,7 @@ export function WindStudio() {
           gridDimsRef.current = targetDims;
           setGridDims(targetDims);
         }
-        syncSceneToEngine(nextEnv, nextWalls, nextFixtures, true, false, nextSolidGroundY);
+        syncSceneToEngine(nextEnv, nextWalls, nextFixtures, true, false, nextSolidGroundY, nextSolidCeilingY);
       }
     },
     [syncSceneToEngine]
@@ -1314,10 +1321,12 @@ export function WindStudio() {
       const sceneFixtures = pending ? pending.fixtures : bootCfg!.preset.fixtures;
       const sceneProbes = pending ? pending.probes : bootCfg!.preset.probes;
       const sceneSolidGroundY = pending ? pending.solidGroundY : (bootCfg!.preset.solidGroundY ?? 1.0);
+      const sceneSolidCeilingY = pending ? pending.solidCeilingY : (bootCfg!.preset.solidCeilingY ?? 0.0);
       const scenePrewarmSec = pending ? pending.prewarmSec : bootCfg!.prewarmSec;
 
       engine.setEnvironment(sceneEnv);
       engine.setSolidGroundY(sceneSolidGroundY);
+      engine.setSolidCeilingY(sceneSolidCeilingY);
       engine.clearWalls();
       for (const w of sceneWalls) {
         engine.paintWallSegment(w.x0, w.y0, w.x1, w.y1, w.thickness ?? 1.5, true);

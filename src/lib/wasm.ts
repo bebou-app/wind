@@ -27,6 +27,7 @@ interface RawWindEngine {
   ): void;
   clear_walls(): void;
   set_solid_ground_y(y: number): void;
+  set_solid_ceiling_y?(y: number): void;
   paint_wall_segment(
     x0: number,
     y0: number,
@@ -182,6 +183,13 @@ export class WindEngineClient {
     const clamped = Number.isFinite(yNorm) ? Math.max(0, Math.min(1, yNorm)) : 1.0;
     if (typeof this.raw.set_solid_ground_y === 'function') {
       this.raw.set_solid_ground_y(clamped);
+    }
+  }
+
+  setSolidCeilingY(yNorm: number): void {
+    const clamped = Number.isFinite(yNorm) ? Math.max(0, Math.min(1, yNorm)) : 0.0;
+    if (typeof this.raw.set_solid_ceiling_y === 'function') {
+      this.raw.set_solid_ceiling_y(clamped);
     }
   }
 

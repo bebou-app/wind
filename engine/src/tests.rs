@@ -1827,6 +1827,7 @@ fn air_curtain_9x16_blocks_outdoor_heat_with_doors_wide_open() {
     let mut s = FluidSolver::new(144, 256);
     s.clear_walls();
     s.set_solid_ground_y(0.718);
+    s.set_solid_ceiling_y(0.19);
     s.env.domain_width_m = 6.5;
     s.env.outdoor_temp = 38.0;
     s.env.outdoor_rh = 42.0;
@@ -1922,4 +1923,15 @@ fn air_curtain_9x16_blocks_outdoor_heat_with_doors_wide_open() {
         a_end > 31.0 && b_end < 25.0 && a_end > b_end + 8.0,
         "Uncooled air curtain should keep Store B far cooler than Store A: A={a_end:.1}C vs B={b_end:.1}C"
     );
+    // Verify solid_ceiling_y = 0.19 keeps all cells above the top title cutoff solid with zero velocity
+    for j in 0..s.ny {
+        if (j as f32 + 0.5) / (s.ny as f32) < 0.19 {
+            for x in 0..s.nx {
+                let idx = j * s.nx + x;
+                assert_eq!(s.solid[idx], 1, "Cell ({x},{j}) above solid_ceiling_y must be solid");
+                assert_eq!(s.u[idx], 0.0, "Cell ({x},{j}) above solid_ceiling_y must have u=0");
+                assert_eq!(s.v[idx], 0.0, "Cell ({x},{j}) above solid_ceiling_y must have v=0");
+            }
+        }
+    }
 }

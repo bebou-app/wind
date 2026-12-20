@@ -157,6 +157,7 @@ pub struct FluidSolver {
     pub indoor: Vec<u8>,
     /// Normalized vertical ground threshold [0..1]; values >= 1.0 disable solid ground masking.
     pub solid_ground_y: f32,
+    pub solid_ceiling_y: f32,
 
     // Fixtures & optional smoke rake emitter
     pub fixtures: Vec<Fixture>,
@@ -219,6 +220,7 @@ impl FluidSolver {
             floor_heat: vec![0.0; n],
             indoor: vec![0; n],
             solid_ground_y: 1.0,
+            solid_ceiling_y: 0.0,
             fixtures: Vec::new(),
             smoke_rake: SmokeRakeConfig::default(),
             gpu_field_a: vec![0.0; n * 4],
@@ -250,6 +252,18 @@ impl FluidSolver {
             return;
         }
         self.solid_ground_y = next;
+        self.rebuild_masks();
+    }
+
+    /// Mark all cells with normalized center `(j + 0.5) / ny < y` as a solid ceiling mask
+    /// (keeps outdoor wind streamlines/particles out of the top title/HUD safe band on 9:16 scenes).
+    /// Values `<= 0.0` disable the solid ceiling mask.
+    pub fn set_solid_ceiling_y(&mut self, y: f32) {
+        let next = if y.is_finite() { y.clamp(0.0, 1.0) } else { 0.0 };
+        if (next - self.solid_ceiling_y).abs() < 1e-6 {
+            return;
+        }
+        self.solid_ceiling_y = next;
         self.rebuild_masks();
     }
 
@@ -472,6 +486,24 @@ impl FluidSolver {
             let ny_f = ny as f32;
             for j in 0..ny {
                 if (j as f32 + 0.5) / ny_f >= self.solid_ground_y {
+                    let row = j * nx;
+                    for x in 0..nx {
+                        let idx = row + x;
+                        self.solid[idx] = 1;
+                        self.solid_cov[idx] = 1.0;
+                        self.solid_kind[idx] = 1;
+                        enclosure[idx] = 1;
+                        self.u[idx] = 0.0;
+                        self.v[idx] = 0.0;
+                    }
+                }
+            }
+        }
+
+        if self.solid_ceiling_y > 0.0 {
+            let ny_f = ny as f32;
+            for j in 0..ny {
+                if (j as f32 + 0.5) / ny_f < self.solid_ceiling_y {
                     let row = j * nx;
                     for x in 0..nx {
                         let idx = row + x;

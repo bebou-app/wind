@@ -72,6 +72,11 @@ impl WindEngine {
         self.solver.pack_gpu_fields();
     }
 
+    pub fn set_solid_ceiling_y(&mut self, y: f32) {
+        self.solver.set_solid_ceiling_y(y);
+        self.solver.pack_gpu_fields();
+    }
+
     pub fn paint_wall_segment(
         &mut self,
         x0: f32,

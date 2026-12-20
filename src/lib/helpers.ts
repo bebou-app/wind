@@ -445,6 +445,9 @@ export function parseSerializedScene(raw: string): SerializedScene | null {
       ...(typeof parsed.solidGroundY === 'number' && Number.isFinite(parsed.solidGroundY)
         ? { solidGroundY: parsed.solidGroundY }
         : {}),
+      ...(typeof parsed.solidCeilingY === 'number' && Number.isFinite(parsed.solidCeilingY)
+        ? { solidCeilingY: parsed.solidCeilingY }
+        : {}),
     };
   } catch {
     return null;

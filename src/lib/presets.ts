@@ -2249,6 +2249,7 @@ export const PRESET_SCENES: PresetScene[] = [
     category: 'physics',
     aspect: '9:16',
     solidGroundY: 0.718,
+    solidCeilingY: 0.19,
     defaultView: 'composite',
     backdropUrl: '/backdrops/air-curtain-9x16.png',
     defaultWallVisibility: 'hidden',

@@ -293,6 +293,7 @@ export interface PresetScene {
   category?: 'home' | 'physics';
   aspect?: DomainAspect;
   solidGroundY?: number;
+  solidCeilingY?: number;
   env: EnvSettings;
   defaultView: ViewMode;
   walls: WallSegment[];
@@ -327,6 +328,7 @@ export interface SerializedScene {
   name: string;
   aspect?: DomainAspect;
   solidGroundY?: number;
+  solidCeilingY?: number;
   env: EnvSettings;
   walls: WallSegment[];
   fixtures: Fixture[];
