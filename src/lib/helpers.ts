@@ -7,6 +7,7 @@ import type {
   EnvSettings,
   Fixture,
   FixtureKind,
+  ForceAnchor,
   RoomLabel,
   SceneDecor,
   SensorProbe,
@@ -17,6 +18,7 @@ import type {
   ViewMode,
   VisualTheme,
   WallSegment,
+  WheelAnchor,
 } from './types';
 
 export const DOMAIN_GRIDS: Record<DomainAspect, { nx: number; ny: number; ratio: number }> = {
@@ -140,6 +142,199 @@ export function formatSpeed(speedMs: number, units: UnitSystem = 'metric', decim
     return `${(speedMs * 2.236936).toFixed(decimals)} mph`;
   }
   return `${speedMs.toFixed(decimals)} m/s`;
+}
+
+export function formatAeroCoeff(value: number, signed = false, decimals = 2): string {
+  const safe = Number.isFinite(value) ? value : 0;
+  const rounded = Math.abs(safe) < 0.5 * Math.pow(10, -decimals) ? 0 : safe;
+  const absStr = Math.abs(rounded).toFixed(decimals);
+  if (signed) {
+    if (rounded > 0) return `+${absStr}`;
+    if (rounded < 0) return `-${absStr}`;
+    return absStr;
+  }
+  return rounded < 0 ? `-${absStr}` : absStr;
+}
+
+export function liftDirectionLabel(cl: number, deadband = 0.03): 'Lift' | 'Downforce' | 'Neutral' {
+  if (!Number.isFinite(cl)) return 'Neutral';
+  if (cl > deadband) return 'Lift';
+  if (cl < -deadband) return 'Downforce';
+  return 'Neutral';
+}
+
+/**
+ * Compute wheel rotation angle in radians for a rolling-road wind tunnel.
+ * When oncoming air moves left-to-right (+groundSpeedMs), the vehicle faces left,
+ * so the tire contact patch moves right (+x) and the wheel rotates counter-clockwise (-rad).
+ */
+export function computeWheelAngle(
+  simTime: number,
+  groundSpeedMs: number,
+  domainWidthM: number,
+  wheelRadiusNormH: number,
+  aspectRatio: number,
+  reducedMotion = false
+): number {
+  if (
+    reducedMotion ||
+    !Number.isFinite(simTime) ||
+    !Number.isFinite(groundSpeedMs) ||
+    Math.abs(groundSpeedMs) < 0.01
+  ) {
+    return 0;
+  }
+  const domainHeightM = domainWidthM / Math.max(aspectRatio, 0.25);
+  const radiusM = Math.max(0.05, wheelRadiusNormH * domainHeightM);
+  const omega = -groundSpeedMs / radiusM;
+  return (simTime * omega) % (Math.PI * 2);
+}
+
+function rasterizeWallSegments(walls: WallSegment[], nx: number, ny: number): Uint8Array {
+  const solid = new Uint8Array(nx * ny);
+  for (const w of walls) {
+    const px0 = w.x0 * nx;
+    const py0 = w.y0 * ny;
+    const px1 = w.x1 * nx;
+    const py1 = w.y1 * ny;
+    const rad = Math.max(0.5, w.thickness ?? 1.5);
+    const r2 = rad * rad;
+    const minIx = Math.max(0, Math.floor(Math.min(px0, px1) - rad - 1));
+    const maxIx = Math.min(nx - 1, Math.ceil(Math.max(px0, px1) + rad + 1));
+    const minIy = Math.max(0, Math.floor(Math.min(py0, py1) - rad - 1));
+    const maxIy = Math.min(ny - 1, Math.ceil(Math.max(py0, py1) + rad + 1));
+    const dx = px1 - px0;
+    const dy = py1 - py0;
+    const len2 = dx * dx + dy * dy;
+    for (let iy = minIy; iy <= maxIy; iy++) {
+      const cy = iy + 0.5;
+      for (let ix = minIx; ix <= maxIx; ix++) {
+        const cx = ix + 0.5;
+        let t = 0;
+        if (len2 > 1e-6) {
+          t = Math.max(0, Math.min(1, ((cx - px0) * dx + (cy - py0) * dy) / len2));
+        }
+        const qx = px0 + t * dx;
+        const qy = py0 + t * dy;
+        const d2 = (cx - qx) * (cx - qx) + (cy - qy) * (cy - qy);
+        if (d2 <= r2) {
+          solid[iy * nx + ix] = 1;
+        }
+      }
+    }
+  }
+  return solid;
+}
+
+/**
+ * Counts fluid cells strictly enclosed inside solid wall bodies (not reachable from
+ * the domain perimeter). Used to verify solid wind-tunnel silhouettes have zero hollow pockets.
+ */
+export function countEnclosedSolidHoles(walls: WallSegment[], nx: number, ny: number): number {
+  const solid = rasterizeWallSegments(walls, nx, ny);
+  const visited = new Uint8Array(nx * ny);
+  const queue = new Int32Array(nx * ny);
+  let head = 0;
+  let tail = 0;
+  const push = (idx: number) => {
+    if (solid[idx] === 0 && visited[idx] === 0) {
+      visited[idx] = 1;
+      queue[tail++] = idx;
+    }
+  };
+  for (let x = 0; x < nx; x++) {
+    push(x);
+    push((ny - 1) * nx + x);
+  }
+  for (let y = 0; y < ny; y++) {
+    push(y * nx);
+    push(y * nx + (nx - 1));
+  }
+  while (head < tail) {
+    const idx = queue[head++];
+    const x = idx % nx;
+    const y = (idx - x) / nx;
+    if (x > 0) push(idx - 1);
+    if (x + 1 < nx) push(idx + 1);
+    if (y > 0) push(idx - nx);
+    if (y + 1 < ny) push(idx + nx);
+  }
+  let holes = 0;
+  for (let i = 0; i < solid.length; i++) {
+    if (solid[i] === 0 && visited[i] === 0) holes++;
+  }
+  return holes;
+}
+
+/**
+ * Rasterizes preset wall segments identically to Rust `paint_wall_segment` and measures
+ * the minimum/maximum open vertical fluid channel (in grid cells) between two stacked
+ * solid bodies (e.g. car roof and roof box) within the normalized region `[xMin..xMax, yMin..yMax]`.
+ */
+export function measurePresetVerticalGapCells(
+  walls: WallSegment[],
+  nx: number,
+  ny: number,
+  xMin: number,
+  xMax: number,
+  yMin: number,
+  yMax: number
+): { stackedColumns: number; openColumns: number; bridgedColumns: number; minGapCells: number; maxGapCells: number } {
+  const solid = rasterizeWallSegments(walls, nx, ny);
+
+  const colStart = Math.max(0, Math.floor(xMin * nx));
+  const colEnd = Math.min(nx - 1, Math.ceil(xMax * nx));
+  const rowStart = Math.max(0, Math.floor(yMin * ny));
+  const rowEnd = Math.min(ny - 1, Math.ceil(yMax * ny));
+
+  let stackedColumns = 0;
+  let openColumns = 0;
+  let bridgedColumns = 0;
+  let minGapCells = Number.POSITIVE_INFINITY;
+  let maxGapCells = 0;
+
+  for (let ix = colStart; ix <= colEnd; ix++) {
+    // Find distinct solid vertical runs within [rowStart..rowEnd]
+    const runs: Array<[number, number]> = [];
+    let inSolid = false;
+    let runStart = 0;
+    for (let iy = rowStart; iy <= rowEnd; iy++) {
+      const s = solid[iy * nx + ix] === 1;
+      if (s && !inSolid) {
+        inSolid = true;
+        runStart = iy;
+      } else if (!s && inSolid) {
+        inSolid = false;
+        runs.push([runStart, iy - 1]);
+      }
+    }
+    if (inSolid) {
+      runs.push([runStart, rowEnd]);
+    }
+    if (runs.length >= 2) {
+      stackedColumns++;
+      const gap = runs[1][0] - runs[0][1] - 1;
+      if (gap > 0) {
+        openColumns++;
+        if (gap < minGapCells) minGapCells = gap;
+        if (gap > maxGapCells) maxGapCells = gap;
+      } else {
+        bridgedColumns++;
+      }
+    } else if (runs.length === 1) {
+      // Single merged vertical wall across the entire window indicates bridging
+      stackedColumns++;
+      bridgedColumns++;
+    }
+  }
+
+  return {
+    stackedColumns,
+    openColumns,
+    bridgedColumns,
+    minGapCells: openColumns > 0 ? minGapCells : 0,
+    maxGapCells,
+  };
 }
 
 export type HitTarget =
@@ -406,7 +601,16 @@ export function serializeScene(
   fixtures: Fixture[],
   probes: SensorProbe[],
   rooms: RoomLabel[],
-  decor?: SceneDecor[]
+  decor?: SceneDecor[],
+  aeroMeta?: {
+    solidGroundY?: number;
+    solidCeilingY?: number;
+    windTunnel?: boolean;
+    rollingRoad?: boolean;
+    preserveAirGapCells?: number;
+    wheels?: WheelAnchor[];
+    forceAnchor?: ForceAnchor;
+  }
 ): string {
   const payload: SerializedScene = {
     version: 1,
@@ -417,6 +621,17 @@ export function serializeScene(
     probes: probes.map((p) => ({ id: p.id, label: p.label, x: p.x, y: p.y })),
     rooms,
     ...(decor && decor.length > 0 ? { decor } : {}),
+    ...(aeroMeta?.solidGroundY !== undefined && aeroMeta.solidGroundY < 0.999
+      ? { solidGroundY: aeroMeta.solidGroundY }
+      : {}),
+    ...(aeroMeta?.solidCeilingY !== undefined && aeroMeta.solidCeilingY > 0.001
+      ? { solidCeilingY: aeroMeta.solidCeilingY }
+      : {}),
+    ...(aeroMeta?.windTunnel ? { windTunnel: true } : {}),
+    ...(aeroMeta?.rollingRoad !== undefined ? { rollingRoad: aeroMeta.rollingRoad } : {}),
+    ...(aeroMeta?.preserveAirGapCells ? { preserveAirGapCells: aeroMeta.preserveAirGapCells } : {}),
+    ...(aeroMeta?.wheels && aeroMeta.wheels.length > 0 ? { wheels: aeroMeta.wheels } : {}),
+    ...(aeroMeta?.forceAnchor ? { forceAnchor: aeroMeta.forceAnchor } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -447,6 +662,17 @@ export function parseSerializedScene(raw: string): SerializedScene | null {
         : {}),
       ...(typeof parsed.solidCeilingY === 'number' && Number.isFinite(parsed.solidCeilingY)
         ? { solidCeilingY: parsed.solidCeilingY }
+        : {}),
+      ...(typeof parsed.windTunnel === 'boolean' ? { windTunnel: parsed.windTunnel } : {}),
+      ...(typeof parsed.rollingRoad === 'boolean' ? { rollingRoad: parsed.rollingRoad } : {}),
+      ...(typeof parsed.preserveAirGapCells === 'number' && Number.isFinite(parsed.preserveAirGapCells)
+        ? { preserveAirGapCells: parsed.preserveAirGapCells }
+        : {}),
+      ...(Array.isArray(parsed.wheels) ? { wheels: parsed.wheels } : {}),
+      ...(parsed.forceAnchor &&
+      typeof parsed.forceAnchor.x === 'number' &&
+      typeof parsed.forceAnchor.y === 'number'
+        ? { forceAnchor: parsed.forceAnchor }
         : {}),
     };
   } catch {

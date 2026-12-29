@@ -10,8 +10,9 @@
 
 use crate::fixtures::{AcMode, Fixture, FixtureKind};
 use crate::plan::{
-    compute_indoor_mask, rasterize_segment, rasterize_segment_coverage, vectorize_floorplan,
-    ImportParams,
+    compute_indoor_mask, measure_air_gap as plan_measure_air_gap, preserve_air_gap_channel,
+    rasterize_segment, rasterize_segment_coverage, vectorize_floorplan, AirGapReport, ImportParams,
+    MIN_AIR_GAP_CELLS,
 };
 use crate::psychro::{
     comfort_score, condensation_risk, dew_point_c, humidity_ratio_from_rh, rh_from_humidity_ratio,
@@ -67,8 +68,44 @@ impl Default for EnvConfig {
     }
 }
 
-/// Summary telemetry packed as 16 f32 values for zero-overhead JS readout.
-pub const STATS_LEN: usize = 16;
+/// Standard sea-level dry air density (kg/m³) used to convert solver pressure into Pascals.
+pub const RHO_AIR: f32 = 1.225;
+
+/// Summary telemetry packed as 24 f32 values for zero-overhead JS readout.
+pub const STATS_LEN: usize = 24;
+
+/// Integrated 2D aerodynamic pressure forces & dimensionless coefficients per unit span.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AeroForces {
+    /// Net streamwise drag force per unit span (N/m, `+` along wind direction).
+    pub force_x: f32,
+    /// Windward front stagnation contribution to drag (N/m).
+    pub force_x_front: f32,
+    /// Leeward rear wake suction contribution to drag (N/m).
+    pub force_x_rear: f32,
+    /// Net vertical force per unit span (N/m, `+` upward lift `-y_grid`, `-` downward downforce `+y_grid`).
+    pub force_y: f32,
+    /// Total integrated pressure drag coefficient (`cd_front + cd_rear`), normalized by `ref_frontal_m`.
+    pub cd: f32,
+    /// Windward front stagnation drag coefficient.
+    pub cd_front: f32,
+    /// Leeward rear wake suction drag coefficient.
+    pub cd_rear: f32,
+    /// Vertical lift/downforce coefficient normalized by `ref_frontal_m` (`cl / cd == force_y / force_x`).
+    pub cl: f32,
+    /// Vertical lift/downforce coefficient normalized by streamwise `ref_chord_m` (airfoil convention).
+    pub cl_chord: f32,
+    /// Reference upstream static pressure (Pa).
+    pub p_ref_pa: f32,
+    /// Projected obstacle frontal height perpendicular to wind (m).
+    pub ref_frontal_m: f32,
+    /// Projected obstacle streamwise chord length along wind (m).
+    pub ref_chord_m: f32,
+    /// Projected obstacle frontal height in grid cells.
+    pub ref_height_cells: usize,
+    /// Number of exposed exterior solid-to-fluid surface faces integrated.
+    pub surface_faces: usize,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SmokeRakeConfig {
@@ -124,9 +161,14 @@ pub struct FluidSolver {
 
     // Pressure & vorticity
     pub p: Vec<f32>,
+    /// Separate warm-start pressure buffer for Projection #1 (forcing/sponge/buoyancy)
+    /// so artificial inlet/outlet sponge ramps do not contaminate convective aerodynamic pressure `p`.
+    p_force: Vec<f32>,
     p_smooth: Vec<f32>,
     div: Vec<f32>,
     curl: Vec<f32>,
+    /// Precomputed fluid-neighbor count (0..=4) for fast branchless Red-Black SOR (0 on solid cells).
+    p_deg: Vec<u8>,
 
     // Scalars: temperature (°C), absolute humidity ratio (g/kg), visual tracer smoke (0..1)
     pub temp: Vec<f32>,
@@ -149,7 +191,8 @@ pub struct FluidSolver {
     pub base_wall_cov: Vec<f32>,
     pub solid: Vec<u8>,
     pub solid_cov: Vec<f32>,
-    /// 0 = air, 1 = structural wall, 2 = closed glass window, 3 = closed door
+    /// 0 = air, 1 = structural wall, 2 = closed glass window, 3 = closed door,
+    /// 4 = solid ground slab, 5 = solid ceiling slab
     pub solid_kind: Vec<u8>,
     /// Manhattan cell distance to nearest solid cell (0 = solid, 1..3 = near wall, 4 = free air)
     pub wall_dist: Vec<u8>,
@@ -158,6 +201,18 @@ pub struct FluidSolver {
     /// Normalized vertical ground threshold [0..1]; values >= 1.0 disable solid ground masking.
     pub solid_ground_y: f32,
     pub solid_ceiling_y: f32,
+    /// Rolling-road moving ground enabled (`u = U_inf` or explicit override along `solid_kind == 4`).
+    pub moving_ground: bool,
+    /// Optional explicit tangential ground speed override (m/s). `None` tracks `U_inf * cos(wind_angle)`.
+    moving_ground_speed_override: Option<f32>,
+    /// Last actual substep dt used for converting solver pressure into physical Pa.
+    last_sub_dt: f32,
+    /// Global max air speed across all fluid cells (for CFL-safe substepping on exterior jets).
+    global_max_speed: f32,
+    /// Cached minimum open vertical air-gap height in cells (updated on mask rebuilds).
+    cached_min_air_gap_cells: usize,
+    /// True when at least one enclosed indoor cell exists (`indoor[i] == 1`).
+    has_indoor: bool,
 
     // Fixtures & optional smoke rake emitter
     pub fixtures: Vec<Fixture>,
@@ -175,7 +230,9 @@ pub struct FluidSolver {
     /// [0] avg_temp, [1] min_temp, [2] max_temp, [3] avg_rh, [4] max_rh,
     /// [5] avg_speed, [6] max_speed, [7] comfort_pct (0..100),
     /// [8] condensation_pct (0..100), [9] sim_time, [10] indoor_cells, [11] avg_dew_point,
-    /// [12] mold_risk_pct (0..100), [13] stagnant_pct (0..100), [14] smoke_avg (0..1), [15] wake_drag_proxy
+    /// [12] mold_risk_pct (0..100), [13] stagnant_pct (0..100), [14] smoke_avg (0..1), [15] wake_drag_proxy,
+    /// [16] cd, [17] cd_front, [18] cd_rear, [19] cl, [20] force_x, [21] force_y,
+    /// [22] min_air_gap_cells, [23] moving_ground_speed
     pub stats_buf: [f32; STATS_LEN],
 }
 
@@ -198,9 +255,11 @@ impl FluidSolver {
             u_hat: vec![0.0; n],
             v_hat: vec![0.0; n],
             p: vec![0.0; n],
+            p_force: vec![0.0; n],
             p_smooth: vec![0.0; n],
             div: vec![0.0; n],
             curl: vec![0.0; n],
+            p_deg: vec![0; n],
             temp: vec![init_t; n],
             temp_tmp: vec![init_t; n],
             temp_hat: vec![init_t; n],
@@ -221,6 +280,12 @@ impl FluidSolver {
             indoor: vec![0; n],
             solid_ground_y: 1.0,
             solid_ceiling_y: 0.0,
+            moving_ground: false,
+            moving_ground_speed_override: None,
+            last_sub_dt: 1.0 / 60.0,
+            global_max_speed: 0.0,
+            cached_min_air_gap_cells: 0,
+            has_indoor: false,
             fixtures: Vec::new(),
             smoke_rake: SmokeRakeConfig::default(),
             gpu_field_a: vec![0.0; n * 4],
@@ -265,6 +330,105 @@ impl FluidSolver {
         }
         self.solid_ceiling_y = next;
         self.rebuild_masks();
+    }
+
+    /// Enable or disable rolling-road tangential boundary velocity along the ground slab (`solid_kind == 4`).
+    /// When enabled without an explicit speed override, auto-tracks `u = env.wind_speed * env.wind_angle.cos()`.
+    pub fn set_moving_ground(&mut self, enabled: bool) {
+        self.moving_ground = enabled;
+        self.moving_ground_speed_override = None;
+        self.enforce_velocity_bcs();
+        self.stats_buf[23] = self.effective_ground_speed();
+    }
+
+    /// Set an explicit tangential rolling-road speed (m/s) along the ground slab (`solid_kind == 4`).
+    /// `0.0` disables the moving ground (stationary no-slip floor).
+    pub fn set_moving_ground_speed(&mut self, speed_ms: f32) {
+        let clamped = if speed_ms.is_finite() {
+            speed_ms.clamp(-MAX_VEL, MAX_VEL)
+        } else {
+            0.0
+        };
+        if clamped.abs() < 1e-5 {
+            self.moving_ground = false;
+            self.moving_ground_speed_override = None;
+        } else {
+            self.moving_ground = true;
+            self.moving_ground_speed_override = Some(clamped);
+        }
+        self.enforce_velocity_bcs();
+        self.stats_buf[23] = self.effective_ground_speed();
+    }
+
+    /// Effective tangential velocity (m/s) enforced along the ground slab (`0.0` when stationary).
+    #[inline]
+    pub fn effective_ground_speed(&self) -> f32 {
+        if !self.moving_ground {
+            return 0.0;
+        }
+        match self.moving_ground_speed_override {
+            Some(s) => s.clamp(-MAX_VEL, MAX_VEL),
+            None => (self.env.wind_speed * self.env.wind_angle.cos()).clamp(-MAX_VEL, MAX_VEL),
+        }
+    }
+
+    #[inline]
+    fn obstacle_y_bounds(&self) -> (usize, usize) {
+        let ny = self.ny;
+        let y_min = if self.solid_ceiling_y > 0.0 {
+            ((self.solid_ceiling_y * ny as f32).ceil() as usize).min(ny.saturating_sub(1))
+        } else {
+            0
+        };
+        let y_max = if self.solid_ground_y < 1.0 {
+            ((self.solid_ground_y * ny as f32).floor() as usize)
+                .saturating_sub(1)
+                .min(ny.saturating_sub(1))
+        } else {
+            ny.saturating_sub(1)
+        };
+        (y_min, y_max.max(y_min))
+    }
+
+    /// Measure vertical air-gap statistics between stacked obstacle walls (excluding ground/ceiling slabs).
+    pub fn measure_air_gap(&self) -> AirGapReport {
+        let (y_min, y_max) = self.obstacle_y_bounds();
+        plan_measure_air_gap(
+            &self.base_wall,
+            self.nx,
+            self.ny,
+            y_min,
+            y_max,
+            MIN_AIR_GAP_CELLS,
+        )
+    }
+
+    /// Strip narrow 2D-dam bridges and preserve a minimum `min_gap_cells` open vertical air channel
+    /// in `base_wall`, rebuild masks, update `stats_buf[22]`, and return the measured minimum gap height.
+    pub fn preserve_air_gap(
+        &mut self,
+        min_gap_cells: usize,
+        max_bridge_width_cells: usize,
+    ) -> usize {
+        let (y_min, y_max) = self.obstacle_y_bounds();
+        let report = preserve_air_gap_channel(
+            &mut self.base_wall,
+            self.nx,
+            self.ny,
+            y_min,
+            y_max,
+            min_gap_cells,
+            max_bridge_width_cells,
+        );
+        for (cov, &w) in self.base_wall_cov.iter_mut().zip(self.base_wall.iter()) {
+            if w == 0 {
+                *cov = 0.0;
+            }
+        }
+        self.rebuild_masks();
+        self.cached_min_air_gap_cells = report.min_gap_cells;
+        self.stats_buf[22] = report.min_gap_cells as f32;
+        report.min_gap_cells
     }
 
     pub fn set_base_wall_mask(&mut self, mask: &[u8]) {
@@ -354,9 +518,11 @@ impl FluidSolver {
         let wx = self.env.wind_speed * self.env.wind_angle.cos();
         let wy = self.env.wind_speed * self.env.wind_angle.sin();
 
+        let ground_u = self.effective_ground_speed();
         let n = self.nx * self.ny;
         for i in 0..n {
             self.p[i] = 0.0;
+            self.p_force[i] = 0.0;
             self.p_smooth[i] = 0.0;
             self.div[i] = 0.0;
             self.curl[i] = 0.0;
@@ -364,7 +530,7 @@ impl FluidSolver {
             self.wetness[i] = 0.0;
             self.stagnation[i] = 0.0;
             if self.solid[i] == 1 {
-                self.u[i] = 0.0;
+                self.u[i] = if self.solid_kind[i] == 4 { ground_u } else { 0.0 };
                 self.v[i] = 0.0;
                 self.temp[i] = 0.5 * (indoor_temp + self.env.outdoor_temp);
                 self.hum_w[i] = in_w;
@@ -484,6 +650,7 @@ impl FluidSolver {
 
         if self.solid_ground_y < 1.0 {
             let ny_f = ny as f32;
+            let ground_u = self.effective_ground_speed();
             for j in 0..ny {
                 if (j as f32 + 0.5) / ny_f >= self.solid_ground_y {
                     let row = j * nx;
@@ -491,9 +658,9 @@ impl FluidSolver {
                         let idx = row + x;
                         self.solid[idx] = 1;
                         self.solid_cov[idx] = 1.0;
-                        self.solid_kind[idx] = 1;
+                        self.solid_kind[idx] = 4;
                         enclosure[idx] = 1;
-                        self.u[idx] = 0.0;
+                        self.u[idx] = ground_u;
                         self.v[idx] = 0.0;
                     }
                 }
@@ -509,7 +676,7 @@ impl FluidSolver {
                         let idx = row + x;
                         self.solid[idx] = 1;
                         self.solid_cov[idx] = 1.0;
-                        self.solid_kind[idx] = 1;
+                        self.solid_kind[idx] = 5;
                         enclosure[idx] = 1;
                         self.u[idx] = 0.0;
                         self.v[idx] = 0.0;
@@ -519,10 +686,32 @@ impl FluidSolver {
         }
 
         self.indoor = compute_indoor_mask(&enclosure, nx, ny);
+        self.has_indoor = self.indoor.iter().any(|&v| v == 1);
+        self.cached_min_air_gap_cells = self.measure_air_gap().min_gap_cells;
 
         // Compute bounded Manhattan distance to nearest solid cell (0=solid, 1..3=wall band, 4=free air)
+        // and precompute fluid-neighbor degree (0..=4) for fast Red-Black SOR (keeping p == 0 on solids).
         for i in 0..n {
-            self.wall_dist[i] = if self.solid[i] == 1 { 0 } else { 4 };
+            if self.solid[i] == 1 {
+                self.wall_dist[i] = 0;
+                self.p[i] = 0.0;
+                self.p_force[i] = 0.0;
+            } else {
+                self.wall_dist[i] = 4;
+            }
+            self.p_deg[i] = 0;
+        }
+        for y in 1..ny - 1 {
+            let row = y * nx;
+            for x in 1..nx - 1 {
+                let i = row + x;
+                if self.solid[i] == 0 {
+                    self.p_deg[i] = (self.solid[i - 1] == 0) as u8
+                        + (self.solid[i + 1] == 0) as u8
+                        + (self.solid[i - nx] == 0) as u8
+                        + (self.solid[i + nx] == 0) as u8;
+                }
+            }
         }
         for _ in 0..3 {
             for y in 1..ny - 1 {
@@ -635,10 +824,11 @@ impl FluidSolver {
     }
 
     /// Advance the coupled CFD + Thermal + Humidity simulation by `dt` seconds.
-    /// Automatically splits into 2 CFL-safe substeps when wind or peak air speed exceeds 7.5 m/s.
+    /// Automatically splits into 2 CFL-safe substeps when wind or peak global air speed exceeds 7.5 m/s.
     pub fn step(&mut self, dt: f32) {
         let dt = dt.clamp(0.002, 0.035);
-        let need_substep = self.env.wind_speed > 7.5 || self.stats_buf[6] > 7.5;
+        let need_substep =
+            self.env.wind_speed > 7.5 || self.global_max_speed > 7.5 || self.stats_buf[6] > 7.5;
         let base_iters = if self.nx.max(self.ny) > 240 { 36 } else { 28 };
         let sub_iters = if self.nx.max(self.ny) > 240 { 28 } else { 22 };
         if need_substep {
@@ -655,6 +845,7 @@ impl FluidSolver {
 
     fn step_once(&mut self, dt: f32, pressure_iters: usize) {
         self.sim_time += dt;
+        self.last_sub_dt = dt.max(1e-5);
 
         // 1. Apply fixture forces (AC jets, heaters, floor heating, windows, steam, exhaust)
         self.apply_fixtures_and_outdoor(dt);
@@ -663,11 +854,42 @@ impl FluidSolver {
         self.apply_buoyancy(dt);
         self.apply_vorticity_confinement(dt);
 
-        // 3. Enforce solid no-slip & project velocity to divergence-free field
+        // 3. Enforce solid no-slip & project velocity to divergence-free field.
+        // In high-speed wind-tunnel regimes (`wind_speed >= 5.0`), exterior air (`indoor == 0`) uses
+        // separate `p_force` so inlet/outlet sponge forcing does not contaminate convective aerodynamic
+        // pressure `p`; enclosed indoor air (`indoor == 1`) shares warm-start pressure across both projections.
         self.enforce_velocity_bcs();
-        self.project_pressure(pressure_iters);
+        if self.env.wind_speed >= 5.0 {
+            if self.has_indoor {
+                for (pf, (&p_val, &ind)) in self
+                    .p_force
+                    .iter_mut()
+                    .zip(self.p.iter().zip(self.indoor.iter()))
+                {
+                    if ind == 1 {
+                        *pf = p_val;
+                    }
+                }
+            }
+            std::mem::swap(&mut self.p, &mut self.p_force);
+            self.project_pressure(pressure_iters);
+            std::mem::swap(&mut self.p, &mut self.p_force);
+            if self.has_indoor {
+                for (p_val, (&pf, &ind)) in self
+                    .p
+                    .iter_mut()
+                    .zip(self.p_force.iter().zip(self.indoor.iter()))
+                {
+                    if ind == 1 {
+                        *p_val = pf;
+                    }
+                }
+            }
+        } else {
+            self.project_pressure(pressure_iters);
+        }
 
-        // 4. Advect velocity (MacCormack 2nd-order TVD-clamped)
+        // 4. Advect velocity (MacCormack 2nd-order TVD-clamped) & project convective aerodynamic pressure
         self.advect_velocity(dt);
         self.diffuse_velocity(dt);
         self.enforce_velocity_bcs();
@@ -1652,10 +1874,11 @@ impl FluidSolver {
     fn enforce_velocity_bcs(&mut self) {
         let nx = self.nx;
         let ny = self.ny;
-        // Solid cells have zero velocity
+        let ground_u = self.effective_ground_speed();
+        // Stationary solid cells have zero velocity; moving-ground slab enforces tangential u = ground_u, v = 0.
         for i in 0..nx * ny {
             if self.solid[i] == 1 {
-                self.u[i] = 0.0;
+                self.u[i] = if self.solid_kind[i] == 4 { ground_u } else { 0.0 };
                 self.v[i] = 0.0;
             }
         }
@@ -1738,7 +1961,9 @@ impl FluidSolver {
             self.p[y * nx + nx - 1] = 0.0;
         }
 
-        // Red-Black SOR iterations (omega = 1.62 converges ~3x faster than Jacobi)
+        // Red-Black SOR iterations (omega = 1.62 converges ~3x faster than Jacobi).
+        // Invariant: `self.p[s] == 0.0` on all solid cells, so summing all 4 neighbors
+        // without per-neighbor branches is mathematically identical to masking solid neighbors.
         let omega = 1.62f32;
         for _ in 0..iterations {
             for parity in 0..2 {
@@ -1748,29 +1973,19 @@ impl FluidSolver {
                     let mut x = start_x;
                     while x < nx - 1 {
                         let i = row + x;
-                        if self.solid[i] == 0 {
-                            let mut sum = self.div[i];
-                            let mut count = 0.0f32;
-                            if self.solid[i - 1] == 0 {
-                                sum += self.p[i - 1];
-                                count += 1.0;
-                            }
-                            if self.solid[i + 1] == 0 {
-                                sum += self.p[i + 1];
-                                count += 1.0;
-                            }
-                            if self.solid[i - nx] == 0 {
-                                sum += self.p[i - nx];
-                                count += 1.0;
-                            }
-                            if self.solid[i + nx] == 0 {
-                                sum += self.p[i + nx];
-                                count += 1.0;
-                            }
-                            if count > 0.0 {
-                                let target = sum / count;
-                                self.p[i] += omega * (target - self.p[i]);
-                            }
+                        let deg = self.p_deg[i];
+                        if deg != 0 {
+                            let sum = self.div[i]
+                                + self.p[i - 1]
+                                + self.p[i + 1]
+                                + self.p[i - nx]
+                                + self.p[i + nx];
+                            let target = if deg == 4 {
+                                sum * 0.25
+                            } else {
+                                sum / deg as f32
+                            };
+                            self.p[i] += omega * (target - self.p[i]);
                         }
                         x += 2;
                     }
@@ -1779,12 +1994,13 @@ impl FluidSolver {
         }
 
         // Subtract pressure gradient from velocity
+        let ground_u = self.effective_ground_speed();
         for y in 1..ny - 1 {
             let row = y * nx;
             for x in 1..nx - 1 {
                 let i = row + x;
                 if self.solid[i] == 1 {
-                    self.u[i] = 0.0;
+                    self.u[i] = if self.solid_kind[i] == 4 { ground_u } else { 0.0 };
                     self.v[i] = 0.0;
                     continue;
                 }
@@ -1874,11 +2090,44 @@ impl FluidSolver {
         (tx, ty)
     }
 
-    /// MacCormack 2nd-order TVD-clamped semi-Lagrangian advection for velocity.
+    /// Bilinear sample directly from a velocity component field whose solid cells already hold
+    /// exact boundary velocities (`0.0` on stationary walls, `ground_u` on rolling-road slab).
+    #[inline]
+    fn sample_bilinear_vel(field: &[f32], nx: usize, ny: usize, x: f32, y: f32) -> (f32, f32, f32) {
+        let cx = x.clamp(0.5, nx as f32 - 1.5);
+        let cy = y.clamp(0.5, ny as f32 - 1.5);
+        let x0 = cx.floor() as usize;
+        let y0 = cy.floor() as usize;
+        let x1 = (x0 + 1).min(nx - 1);
+        let y1 = (y0 + 1).min(ny - 1);
+        let sx = cx - x0 as f32;
+        let sy = cy - y0 as f32;
+
+        let i00 = y0 * nx + x0;
+        let i10 = y0 * nx + x1;
+        let i01 = y1 * nx + x0;
+        let i11 = y1 * nx + x1;
+
+        let v00 = field[i00];
+        let v10 = field[i10];
+        let v01 = field[i01];
+        let v11 = field[i11];
+
+        let min_v = v00.min(v10).min(v01).min(v11);
+        let max_v = v00.max(v10).max(v01).max(v11);
+
+        let top = v00 + sx * (v10 - v00);
+        let bot = v01 + sx * (v11 - v01);
+        (top + sy * (bot - top), min_v, max_v)
+    }
+
+    /// MacCormack 2nd-order TVD-clamped semi-Lagrangian advection for velocity,
+    /// preserving exact rolling-road tangential velocity on `solid_kind == 4` ground cells.
     fn advect_velocity(&mut self, dt: f32) {
         let nx = self.nx;
         let ny = self.ny;
         let inv_dx = dt / self.cell_meters();
+        let ground_u = self.effective_ground_speed();
 
         // Forward step (semi-Lagrangian)
         for y in 1..ny - 1 {
@@ -1886,16 +2135,31 @@ impl FluidSolver {
             for x in 1..nx - 1 {
                 let i = row + x;
                 if self.solid[i] == 1 {
-                    self.u_hat[i] = 0.0;
+                    self.u_hat[i] = if self.solid_kind[i] == 4 { ground_u } else { 0.0 };
                     self.v_hat[i] = 0.0;
                     continue;
                 }
                 let bx = x as f32 - self.u[i] * inv_dx;
                 let by = y as f32 - self.v[i] * inv_dx;
-                let (uh, _, _) = Self::sample_bilinear(&self.u, &self.solid, nx, ny, bx, by, 0.0);
-                let (vh, _, _) = Self::sample_bilinear(&self.v, &self.solid, nx, ny, bx, by, 0.0);
+                let (uh, _, _) = Self::sample_bilinear_vel(&self.u, nx, ny, bx, by);
+                let (vh, _, _) = Self::sample_bilinear_vel(&self.v, nx, ny, bx, by);
                 self.u_hat[i] = uh;
                 self.v_hat[i] = vh;
+            }
+        }
+        // Sync border ground cells in u_hat when rolling road is active
+        if ground_u.abs() > 1e-5 && self.solid_ground_y < 1.0 {
+            let g0 = ((self.solid_ground_y * ny as f32 - 0.5).ceil().max(0.0) as usize).min(ny);
+            for y in g0..ny {
+                let row = y * nx;
+                self.u_hat[row] = ground_u;
+                self.u_hat[row + nx - 1] = ground_u;
+            }
+            let last_row = (ny - 1) * nx;
+            for x in 0..nx {
+                if self.solid_kind[last_row + x] == 4 {
+                    self.u_hat[last_row + x] = ground_u;
+                }
             }
         }
 
@@ -1906,7 +2170,7 @@ impl FluidSolver {
             for x in 1..nx - 1 {
                 let i = row + x;
                 if self.solid[i] == 1 {
-                    self.u_tmp[i] = 0.0;
+                    self.u_tmp[i] = if self.solid_kind[i] == 4 { ground_u } else { 0.0 };
                     self.v_tmp[i] = 0.0;
                     continue;
                 }
@@ -1915,19 +2179,15 @@ impl FluidSolver {
                 let fx = x as f32 + self.u[i] * inv_dx;
                 let fy = y as f32 + self.v[i] * inv_dx;
 
-                let (u_sl, u_min, u_max) =
-                    Self::sample_bilinear(&self.u, &self.solid, nx, ny, bx, by, 0.0);
-                let (v_sl, v_min, v_max) =
-                    Self::sample_bilinear(&self.v, &self.solid, nx, ny, bx, by, 0.0);
-                let (u_back, _, _) =
-                    Self::sample_bilinear(&self.u_hat, &self.solid, nx, ny, fx, fy, 0.0);
-                let (v_back, _, _) =
-                    Self::sample_bilinear(&self.v_hat, &self.solid, nx, ny, fx, fy, 0.0);
+                let (u_sl, u_min, u_max) = Self::sample_bilinear_vel(&self.u, nx, ny, bx, by);
+                let (v_sl, v_min, v_max) = Self::sample_bilinear_vel(&self.v, nx, ny, bx, by);
+                let (u_back, _, _) = Self::sample_bilinear_vel(&self.u_hat, nx, ny, fx, fy);
+                let (v_back, _, _) = Self::sample_bilinear_vel(&self.v_hat, nx, ny, fx, fy);
 
                 let u_mc = (u_sl + 0.5 * (self.u[i] - u_back)).clamp(u_min, u_max);
                 let v_mc = (v_sl + 0.5 * (self.v[i] - v_back)).clamp(v_min, v_max);
-                self.u_tmp[i] = u_mc * drag;
-                self.v_tmp[i] = v_mc * drag;
+                self.u_tmp[i] = (u_mc * drag).clamp(-MAX_VEL, MAX_VEL);
+                self.v_tmp[i] = (v_mc * drag).clamp(-MAX_VEL, MAX_VEL);
             }
         }
 
@@ -1937,31 +2197,51 @@ impl FluidSolver {
 
     fn diffuse_velocity(&mut self, dt: f32) {
         let a = (self.env.viscosity * dt / (self.cell_meters() * self.cell_meters())).clamp(0.0, 0.18);
-        if a < 1e-5 {
-            return;
-        }
         let nx = self.nx;
         let ny = self.ny;
-        let inv = 1.0 / (1.0 + 4.0 * a);
-        for y in 1..ny - 1 {
-            let row = y * nx;
-            for x in 1..nx - 1 {
-                let i = row + x;
-                if self.solid[i] == 1 {
-                    self.u_tmp[i] = 0.0;
-                    self.v_tmp[i] = 0.0;
-                    continue;
+        let ground_u = self.effective_ground_speed();
+        if a >= 1e-5 {
+            let inv = 1.0 / (1.0 + 4.0 * a);
+            for y in 1..ny - 1 {
+                let row = y * nx;
+                for x in 1..nx - 1 {
+                    let i = row + x;
+                    if self.solid[i] == 1 {
+                        self.u_tmp[i] = if self.solid_kind[i] == 4 { ground_u } else { 0.0 };
+                        self.v_tmp[i] = 0.0;
+                        continue;
+                    }
+                    self.u_tmp[i] = (self.u[i]
+                        + a * (self.u[i - 1] + self.u[i + 1] + self.u[i - nx] + self.u[i + nx]))
+                        * inv;
+                    self.v_tmp[i] = (self.v[i]
+                        + a * (self.v[i - 1] + self.v[i + 1] + self.v[i - nx] + self.v[i + nx]))
+                        * inv;
                 }
-                self.u_tmp[i] = (self.u[i]
-                    + a * (self.u[i - 1] + self.u[i + 1] + self.u[i - nx] + self.u[i + nx]))
-                    * inv;
-                self.v_tmp[i] = (self.v[i]
-                    + a * (self.v[i - 1] + self.v[i + 1] + self.v[i - nx] + self.v[i + nx]))
-                    * inv;
+            }
+            std::mem::swap(&mut self.u, &mut self.u_tmp);
+            std::mem::swap(&mut self.v, &mut self.v_tmp);
+        }
+
+        // Tangential ground-wall boundary-layer shear coupling along the single fluid row
+        // immediately above the solid ground slab (`solid_kind == 4`). Stationary floor
+        // (`ground_u == 0`) develops a physical no-slip boundary layer; rolling road
+        // (`ground_u == U_inf`) maintains tangential momentum without artificial ground drag.
+        if self.solid_ground_y < 1.0 {
+            let g0 = ((self.solid_ground_y * ny as f32 - 0.5).ceil().max(0.0) as usize).min(ny);
+            if g0 >= 2 && g0 < ny {
+                let y = g0 - 1;
+                let row = y * nx;
+                let ground_shear = (2.6 * dt).clamp(0.0, 0.30);
+                for x in 1..nx - 1 {
+                    let i = row + x;
+                    if self.solid[i] == 0 && self.indoor[i] == 0 && self.solid_kind[i + nx] == 4 {
+                        self.u[i] =
+                            (self.u[i] + (ground_u - self.u[i]) * ground_shear).clamp(-MAX_VEL, MAX_VEL);
+                    }
+                }
             }
         }
-        std::mem::swap(&mut self.u, &mut self.u_tmp);
-        std::mem::swap(&mut self.v, &mut self.v_tmp);
     }
 
     fn advect_scalars(&mut self, dt: f32) {
@@ -1979,15 +2259,17 @@ impl FluidSolver {
                     self.hum_w_hat[i] = self.hum_w[i];
                     continue;
                 }
-                let (bx, by) = Self::clamp_trace_solid(
-                    &self.solid,
-                    nx,
-                    ny,
-                    x,
-                    y,
-                    x as f32 - self.u[i] * inv_dx,
-                    y as f32 - self.v[i] * inv_dx,
-                );
+                let du = self.u[i] * inv_dx;
+                let dv = self.v[i] * inv_dx;
+                let raw_bx = x as f32 - du;
+                let raw_by = y as f32 - dv;
+                let (bx, by) = if du.abs().max(dv.abs()) <= 0.75
+                    || du.abs() + dv.abs() + 1.0 < self.wall_dist[i] as f32
+                {
+                    (raw_bx, raw_by)
+                } else {
+                    Self::clamp_trace_solid(&self.solid, nx, ny, x, y, raw_bx, raw_by)
+                };
                 let (th, _, _) =
                     Self::sample_bilinear(&self.temp, &self.solid, nx, ny, bx, by, self.temp[i]);
                 let (wh, _, _) =
@@ -2009,24 +2291,23 @@ impl FluidSolver {
                     self.smoke_tmp[i] = 0.0;
                     continue;
                 }
-                let (bx, by) = Self::clamp_trace_solid(
-                    &self.solid,
-                    nx,
-                    ny,
-                    x,
-                    y,
-                    x as f32 - self.u[i] * inv_dx,
-                    y as f32 - self.v[i] * inv_dx,
-                );
-                let (fx, fy) = Self::clamp_trace_solid(
-                    &self.solid,
-                    nx,
-                    ny,
-                    x,
-                    y,
-                    x as f32 + self.u[i] * inv_dx,
-                    y as f32 + self.v[i] * inv_dx,
-                );
+                let du = self.u[i] * inv_dx;
+                let dv = self.v[i] * inv_dx;
+                let raw_bx = x as f32 - du;
+                let raw_by = y as f32 - dv;
+                let raw_fx = x as f32 + du;
+                let raw_fy = y as f32 + dv;
+                let (bx, by, fx, fy) = if du.abs().max(dv.abs()) <= 0.75
+                    || du.abs() + dv.abs() + 1.0 < self.wall_dist[i] as f32
+                {
+                    (raw_bx, raw_by, raw_fx, raw_fy)
+                } else {
+                    let (b0, b1) =
+                        Self::clamp_trace_solid(&self.solid, nx, ny, x, y, raw_bx, raw_by);
+                    let (f0, f1) =
+                        Self::clamp_trace_solid(&self.solid, nx, ny, x, y, raw_fx, raw_fy);
+                    (b0, b1, f0, f1)
+                };
 
                 let (t_sl, t_min, t_max) =
                     Self::sample_bilinear(&self.temp, &self.solid, nx, ny, bx, by, self.temp[i]);
@@ -2163,11 +2444,20 @@ impl FluidSolver {
     /// excess water vapor condenses out gradually (keeping RH realistically <= 100%).
     fn apply_condensation(&mut self, dt: f32) {
         let rate = (3.5 * dt).min(0.5);
+        let mut last_t = f32::NAN;
+        let mut last_w_sat = 0.0f32;
         for i in 0..self.nx * self.ny {
             if self.solid[i] == 1 {
                 continue;
             }
-            let w_sat = saturation_humidity_ratio(self.temp[i]);
+            let t = self.temp[i];
+            let w_sat = if t == last_t {
+                last_w_sat
+            } else {
+                last_t = t;
+                last_w_sat = saturation_humidity_ratio(t);
+                last_w_sat
+            };
             if self.hum_w[i] > w_sat {
                 let excess = self.hum_w[i] - w_sat;
                 self.hum_w[i] -= excess * rate;
@@ -2191,20 +2481,20 @@ impl FluidSolver {
             }
             self.p_smooth[i] += (self.p[i] - self.p_smooth[i]) * p_alpha;
 
-            let speed = (self.u[i] * self.u[i] + self.v[i] * self.v[i]).sqrt();
-            let t = self.temp[i];
-            let rh = rh_from_humidity_ratio(t, self.hum_w[i]);
-            let dew_r = condensation_risk(t, rh);
-
             // Surface wetness / frost accumulates along cold wall/glass boundaries (wall_dist 1..2)
             // and evaporates visibly when warm dry airflow sweeps across it.
             let wd = self.wall_dist[i];
+            let is_in = self.indoor[i] == 1;
             if wd == 1 || wd == 2 {
+                let t = self.temp[i];
+                let rh = rh_from_humidity_ratio(t, self.hum_w[i]);
+                let dew_r = if rh >= 65.0 { condensation_risk(t, rh) } else { 0.0 };
                 let wall_weight = if wd == 1 { 1.0 } else { 0.65 };
                 if dew_r > 0.30 {
                     let grow = (dew_r - 0.26) * 0.42 * wall_weight * dt;
                     self.wetness[i] = (self.wetness[i] + grow).min(1.0);
                 } else {
+                    let speed = (self.u[i] * self.u[i] + self.v[i] * self.v[i]).sqrt();
                     let dry = (0.14 + 0.48 * speed.min(3.0)) * (1.0 - dew_r) * dt;
                     self.wetness[i] = (self.wetness[i] - dry).max(0.0);
                 }
@@ -2213,7 +2503,8 @@ impl FluidSolver {
             }
 
             // Stagnation is strictly indoor-gated so calm exterior skies stay 100% spotless.
-            if self.indoor[i] == 1 {
+            if is_in {
+                let speed = (self.u[i] * self.u[i] + self.v[i] * self.v[i]).sqrt();
                 if speed < 0.16 {
                     let calm = 1.0 - (speed / 0.16);
                     self.stagnation[i] = (self.stagnation[i] + calm * 0.28 * dt).min(1.0);
@@ -2227,7 +2518,196 @@ impl FluidSolver {
         }
     }
 
-    /// Pack zero-copy GPU RGBA32F buffers and compute indoor telemetry stats.
+    /// Integrate surface pressure forces around all obstacle walls (`solid_kind` in `1..=3`)
+    /// across the full simulation domain.
+    pub fn compute_aero_forces(&self) -> AeroForces {
+        self.compute_aero_forces_in_rect(0.0, 0.0, 1.0, 1.0)
+    }
+
+    /// Integrate surface pressure forces around obstacle walls (`solid_kind` in `1..=3`) inside
+    /// normalized rectangle `[u0..u1] x [v0..v1]`, excluding ground/ceiling slabs and outer 1-cell border.
+    pub fn compute_aero_forces_in_rect(&self, u0: f32, v0: f32, u1: f32, v1: f32) -> AeroForces {
+        let u_inf = self.env.wind_speed;
+        let nx = self.nx;
+        let ny = self.ny;
+        if !u_inf.is_finite() || u_inf < 0.05 || nx < 4 || ny < 4 {
+            return AeroForces::default();
+        }
+
+        let u_lo = u0.min(u1).clamp(0.0, 1.0);
+        let u_hi = u0.max(u1).clamp(0.0, 1.0);
+        let v_lo = v0.min(v1).clamp(0.0, 1.0);
+        let v_hi = v0.max(v1).clamp(0.0, 1.0);
+        let x_min = ((u_lo * nx as f32).floor() as usize).clamp(1, nx - 2);
+        let x_max = ((u_hi * nx as f32).ceil() as usize).clamp(x_min, nx - 2);
+        let y_min = ((v_lo * ny as f32).floor() as usize).clamp(1, ny - 2);
+        let y_max = ((v_hi * ny as f32).ceil() as usize).clamp(y_min, ny - 2);
+
+        let ex = self.env.wind_angle.cos();
+        let ey = self.env.wind_angle.sin();
+
+        // Sample upstream freestream static pressure `p_inf` along upwind edge of the rect
+        let mut p_inf_sum = 0.0f64;
+        let mut p_inf_cnt = 0u32;
+        if ex.abs() >= ey.abs() {
+            let (sx0, sx1) = if ex >= 0.0 {
+                let s0 = x_min.max(2);
+                (s0, (s0 + 6).min(x_max))
+            } else {
+                let s1 = x_max.min(nx - 3);
+                (s1.saturating_sub(6).max(x_min), s1)
+            };
+            for y in y_min..=y_max {
+                let row = y * nx;
+                for x in sx0..=sx1 {
+                    let i = row + x;
+                    if self.solid[i] == 0 && self.indoor[i] == 0 {
+                        p_inf_sum += self.p_smooth[i] as f64;
+                        p_inf_cnt += 1;
+                    }
+                }
+            }
+        } else {
+            let (sy0, sy1) = if ey >= 0.0 {
+                let s0 = y_min.max(2);
+                (s0, (s0 + 6).min(y_max))
+            } else {
+                let s1 = y_max.min(ny - 3);
+                (s1.saturating_sub(6).max(y_min), s1)
+            };
+            for y in sy0..=sy1 {
+                let row = y * nx;
+                for x in x_min..=x_max {
+                    let i = row + x;
+                    if self.solid[i] == 0 && self.indoor[i] == 0 {
+                        p_inf_sum += self.p_smooth[i] as f64;
+                        p_inf_cnt += 1;
+                    }
+                }
+            }
+        }
+        if p_inf_cnt == 0 {
+            for y in y_min..=y_max {
+                let row = y * nx;
+                for x in x_min..=x_max {
+                    let i = row + x;
+                    if self.solid[i] == 0 {
+                        p_inf_sum += self.p_smooth[i] as f64;
+                        p_inf_cnt += 1;
+                    }
+                }
+            }
+        }
+        let p_inf = if p_inf_cnt > 0 {
+            (p_inf_sum / p_inf_cnt as f64) as f32
+        } else {
+            0.0
+        };
+
+        let dx = self.cell_meters();
+        let p_scale = RHO_AIR * (dx / self.last_sub_dt.max(1e-5));
+        let mut force_x_front = 0.0f64;
+        let mut force_x_rear = 0.0f64;
+        let mut force_y = 0.0f64;
+        let mut surface_faces = 0usize;
+        let mut obstacle_cells = 0usize;
+        let mut min_along = f32::INFINITY;
+        let mut max_along = f32::NEG_INFINITY;
+        let mut min_perp = f32::INFINITY;
+        let mut max_perp = f32::NEG_INFINITY;
+
+        for y in y_min..=y_max {
+            let row = y * nx;
+            for x in x_min..=x_max {
+                let i = row + x;
+                let kind = self.solid_kind[i];
+                if kind == 0 || kind > 3 {
+                    continue;
+                }
+                obstacle_cells += 1;
+                let xf = x as f32;
+                let yf = y as f32;
+                let along = xf * ex + yf * ey;
+                let perp = -xf * ey + yf * ex;
+                if along < min_along {
+                    min_along = along;
+                }
+                if along > max_along {
+                    max_along = along;
+                }
+                if perp < min_perp {
+                    min_perp = perp;
+                }
+                if perp > max_perp {
+                    max_perp = perp;
+                }
+
+                // Integrate exposed exterior solid-to-fluid faces with outward normal `n = (nx_f, ny_f)`
+                let neighbors: [(usize, f32, f32); 4] = [
+                    (i - 1, -1.0, 0.0),
+                    (i + 1, 1.0, 0.0),
+                    (i - nx, 0.0, -1.0),
+                    (i + nx, 0.0, 1.0),
+                ];
+                for (ni, n_x, n_y) in neighbors {
+                    if self.solid[ni] == 0 && self.indoor[ni] == 0 {
+                        let p_pa = (self.p_smooth[ni] - p_inf) * p_scale;
+                        let n_dot_w = n_x * ex + n_y * ey;
+                        let df_drag = (-p_pa * n_dot_w * dx) as f64;
+                        if n_dot_w < -1e-6 {
+                            force_x_front += df_drag;
+                        } else if n_dot_w > 1e-6 {
+                            force_x_rear += df_drag;
+                        }
+                        // Grid +y is down; aerodynamic +lift is upward (-y_grid), so dF_lift = +p_pa * n_y * dx.
+                        force_y += (p_pa * n_y * dx) as f64;
+                        surface_faces += 1;
+                    }
+                }
+            }
+        }
+
+        if obstacle_cells == 0 || surface_faces == 0 {
+            return AeroForces::default();
+        }
+
+        let frontal_cells_f = (max_perp - min_perp + 1.0).max(1.0);
+        let chord_cells_f = (max_along - min_along + 1.0).max(1.0);
+        let ref_height_cells = frontal_cells_f.round().max(1.0) as usize;
+        let ref_frontal_m = frontal_cells_f * dx;
+        let ref_chord_m = chord_cells_f * dx;
+        let q_inf = 0.5 * RHO_AIR * u_inf * u_inf;
+
+        let fx_f = force_x_front as f32;
+        let fx_r = force_x_rear as f32;
+        let fx = fx_f + fx_r;
+        let fy = force_y as f32;
+        let inv_qf = 1.0 / (q_inf * ref_frontal_m).max(1e-6);
+        let inv_qc = 1.0 / (q_inf * ref_chord_m).max(1e-6);
+
+        let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let cd_front = clean(fx_f * inv_qf);
+        let cd_rear = clean(fx_r * inv_qf);
+
+        AeroForces {
+            force_x: clean(fx),
+            force_x_front: clean(fx_f),
+            force_x_rear: clean(fx_r),
+            force_y: clean(fy),
+            cd: clean(cd_front + cd_rear),
+            cd_front,
+            cd_rear,
+            cl: clean(fy * inv_qf),
+            cl_chord: clean(fy * inv_qc),
+            p_ref_pa: clean(p_inf * p_scale),
+            ref_frontal_m,
+            ref_chord_m,
+            ref_height_cells,
+            surface_faces,
+        }
+    }
+
+    /// Pack zero-copy GPU RGBA32F buffers and compute indoor + aerodynamic telemetry stats.
     pub fn pack_gpu_fields(&mut self) {
         let n = self.nx * self.ny;
         let mut sum_t = 0.0f64;
@@ -2247,6 +2727,7 @@ impl FluidSolver {
         let mut sum_smoke = 0.0f64;
         let mut wake_drag_sum = 0.0f64;
         let mut wake_drag_cnt = 0u32;
+        let mut global_max_speed = 0.0f32;
 
         let nx = self.nx;
         let ny = self.ny;
@@ -2268,13 +2749,25 @@ impl FluidSolver {
         let p_scale = (0.30 + 0.09 * self.env.wind_speed).max(0.30);
         let curl_scale = (0.90 + 0.22 * self.env.wind_speed).max(0.90);
 
+        let mut last_t_rh = f32::NAN;
+        let mut last_w_rh = f32::NAN;
+        let mut last_rh = 50.0f32;
+
         for i in 0..n {
             let x = i % nx;
             let y = i / nx;
             let u = self.u[i];
             let v = self.v[i];
             let mut t = self.temp[i];
-            let mut rh = rh_from_humidity_ratio(t, self.hum_w[i]);
+            let w_cur = self.hum_w[i];
+            let mut rh = if t == last_t_rh && w_cur == last_w_rh {
+                last_rh
+            } else {
+                last_t_rh = t;
+                last_w_rh = w_cur;
+                last_rh = rh_from_humidity_ratio(t, w_cur);
+                last_rh
+            };
             let mut p_val = self.p_smooth[i] - p_mean;
             let mut wet = self.wetness[i];
             // For solid cells, pack the average temp/RH/pressure of adjacent fluid cells (preferring exterior
@@ -2327,7 +2820,10 @@ impl FluidSolver {
                 wet = max_wet * 0.90;
             }
             let speed = (u * u + v * v).sqrt();
-            let dew_r = if self.solid[i] == 0 {
+            if self.solid[i] == 0 && speed > global_max_speed {
+                global_max_speed = speed;
+            }
+            let dew_r = if self.solid[i] == 0 && rh >= 65.0 {
                 condensation_risk(t, rh)
             } else {
                 0.0
@@ -2340,7 +2836,7 @@ impl FluidSolver {
             self.gpu_field_a[o + 3] = rh * 0.01;
 
             let solid_vis = match self.solid_kind[i] {
-                1 => self.solid_cov[i].max(0.55),
+                1 | 4 | 5 => self.solid_cov[i].max(0.55),
                 2 | 3 => 0.42, // seals particles cleanly while vector overlay draws crisp glass/door
                 _ => self.solid_cov[i],
             };
@@ -2460,6 +2956,9 @@ impl FluidSolver {
         } else {
             0.0
         };
+        self.global_max_speed = global_max_speed;
+        let aero = self.compute_aero_forces();
+        let moving_ground_speed = self.effective_ground_speed();
         self.stats_buf = [
             (sum_t * inv) as f32,
             if min_t.is_finite() { min_t } else { 20.0 },
@@ -2477,6 +2976,14 @@ impl FluidSolver {
             stag_pct,
             smoke_avg,
             wake_drag,
+            aero.cd,
+            aero.cd_front,
+            aero.cd_rear,
+            aero.cl,
+            aero.force_x,
+            aero.force_y,
+            self.cached_min_air_gap_cells as f32,
+            moving_ground_speed,
         ];
     }
 

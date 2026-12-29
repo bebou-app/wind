@@ -9,15 +9,25 @@ import type {
   CameraState,
   EnvSettings,
   Fixture,
+  ForceAnchor,
   PointSample,
   RoomLabel,
   SceneDecor,
   SensorProbe,
+  SimStats,
   UnitSystem,
   ViewMode,
   VisualTheme,
+  WheelAnchor,
 } from './types';
-import { formatTemp, formatTempShort } from './helpers';
+import {
+  computeWheelAngle,
+  formatAeroCoeff,
+  formatSpeed,
+  formatTemp,
+  formatTempShort,
+  liftDirectionLabel,
+} from './helpers';
 
 export interface OverlayState {
   width: number;
@@ -31,6 +41,14 @@ export interface OverlayState {
   units?: UnitSystem;
   camera?: CameraState;
   env: EnvSettings;
+  stats?: SimStats;
+  windTunnel?: boolean;
+  rollingRoad?: boolean;
+  solidGroundY?: number;
+  solidCeilingY?: number;
+  wheels?: WheelAnchor[];
+  forceAnchor?: ForceAnchor;
+  reducedMotion?: boolean;
   fixtures: Fixture[];
   selectedId: number | null;
   hoveredId: number | null;
@@ -106,6 +124,43 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, s: OverlayState): voi
     drawSceneDecor(ctx, s.decor, width, height, dark);
   }
 
+  // 2b. Wind-tunnel rolling-road belt ticks & spinning/stationary vehicle wheels
+  if (s.windTunnel && s.showDecor !== false) {
+    const effectiveGroundSpeed = s.rollingRoad
+      ? Math.abs(s.stats?.movingGroundSpeed ?? 0) > 0.01
+        ? s.stats!.movingGroundSpeed
+        : s.env.windSpeed * Math.cos(s.env.windAngle)
+      : 0;
+    if (typeof s.solidGroundY === 'number' && s.solidGroundY < 0.99) {
+      drawRoadSurfaceCue(
+        ctx,
+        width,
+        height,
+        s.solidGroundY,
+        Boolean(s.rollingRoad),
+        effectiveGroundSpeed,
+        s.simTime,
+        s.env.domainWidthM,
+        darkField,
+        Boolean(s.reducedMotion)
+      );
+    }
+    if (s.wheels && s.wheels.length > 0) {
+      drawVehicleWheels(
+        ctx,
+        s.wheels,
+        width,
+        height,
+        Boolean(s.rollingRoad),
+        effectiveGroundSpeed,
+        s.simTime,
+        s.env.domainWidthM,
+        darkField,
+        Boolean(s.reducedMotion)
+      );
+    }
+  }
+
   // 3. Crisp architectural room labels with readability halo (boosted over Tunnel LIC & Thermal IR)
   if (s.showLabels) {
     ctx.save();
@@ -125,7 +180,17 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, s: OverlayState): voi
 
   // 4. Outdoor wind direction indicator arrows along perimeter edges (suppressed when fixtures=0)
   if (s.showFixtures !== false && s.env.windSpeed > 0.25) {
-    drawOutdoorWindChevrons(ctx, width, height, s.env.windAngle, s.env.windSpeed, s.simTime, darkField);
+    drawOutdoorWindChevrons(
+      ctx,
+      width,
+      height,
+      s.env.windAngle,
+      s.env.windSpeed,
+      s.simTime,
+      darkField,
+      s.solidGroundY ?? 1.0,
+      s.solidCeilingY ?? 0.0
+    );
   }
 
   // 5. Floor Heating zones first (underneath other fixtures)
@@ -234,8 +299,21 @@ export function drawOverlay(ctx: CanvasRenderingContext2D, s: OverlayState): voi
     const pillScale = Math.max(0.5, Math.min(3.5, (s.pillScale ?? 1) * responsivePillScale));
     for (const probe of s.probes) {
       const sample = s.probeSamples.get(probe.id);
-      drawProbePin(ctx, probe, sample, width, height, dark, pillScale, units);
+      drawProbePin(ctx, probe, sample, width, height, dark, pillScale, units, Boolean(s.windTunnel));
     }
+  }
+
+  // 7b. Wind-tunnel live aerodynamic force & vertical stability vector (F_x, F_y)
+  if (s.windTunnel && s.stats && s.env.windSpeed > 0.25) {
+    drawAeroForceVector(
+      ctx,
+      width,
+      height,
+      s.stats,
+      s.forceAnchor ?? { x: 0.52, y: 0.27 },
+      darkField,
+      compact
+    );
   }
 
   // 8. Hover cursor wind-vane compass (hidden in Cinema Mode)
@@ -638,7 +716,9 @@ function drawOutdoorWindChevrons(
   angle: number,
   speed: number,
   time: number,
-  dark: boolean
+  dark: boolean,
+  solidGroundY = 1.0,
+  solidCeilingY = 0.0
 ) {
   ctx.save();
   const dx = Math.cos(angle);
@@ -663,6 +743,7 @@ function drawOutdoorWindChevrons(
   ];
 
   for (const [ax, ay] of anchors) {
+    if (ay >= solidGroundY - 0.025 || ay <= solidCeilingY + 0.025) continue;
     const cx = ax * w + dx * (pulse - 0.5) * 14;
     const cy = ay * h + dy * (pulse - 0.5) * 14;
     ctx.save();
@@ -1623,7 +1704,8 @@ function drawProbePin(
   h: number,
   dark: boolean,
   pillScale = 1,
-  units: UnitSystem = 'metric'
+  units: UnitSystem = 'metric',
+  windTunnel = false
 ) {
   const px = probe.x * w;
   const py = probe.y * h;
@@ -1639,9 +1721,16 @@ function drawProbePin(
   ctx.stroke();
 
   if (sample) {
-    const tempStr =
-      units === 'imperial' ? formatTempShort(sample.temp, 'imperial') : formatTemp(sample.temp, 'metric', 1).replace('C', '');
-    const text = `${probe.label} ${tempStr} · ${Math.round(sample.rh)}%`;
+    let text: string;
+    if (windTunnel) {
+      text = `${probe.label} · ${formatSpeed(sample.speed, units, 1)}`;
+    } else {
+      const tempStr =
+        units === 'imperial'
+          ? formatTempShort(sample.temp, 'imperial')
+          : formatTemp(sample.temp, 'metric', 1).replace('C', '');
+      text = `${probe.label} ${tempStr} · ${Math.round(sample.rh)}%`;
+    }
     drawPill(
       ctx,
       px,
@@ -1737,4 +1826,309 @@ function roundRect(
   ctx.arcTo(x, y + h, x, y, rad);
   ctx.arcTo(x, y, x + w, y, rad);
   ctx.closePath();
+}
+
+function drawRoadSurfaceCue(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  solidGroundY: number,
+  rollingRoad: boolean,
+  groundSpeedMs: number,
+  simTime: number,
+  domainWidthM: number,
+  darkField: boolean,
+  reducedMotion: boolean
+) {
+  const gy = solidGroundY * h;
+  const bandH = Math.max(8, Math.min(20, (1 - solidGroundY) * h * 0.32));
+  const halo = darkField ? 'rgba(9, 12, 17, 0.82)' : 'rgba(255, 255, 255, 0.86)';
+  const lineInk = darkField ? 'rgba(248, 250, 252, 0.72)' : 'rgba(43, 26, 16, 0.68)';
+  const dashInk = rollingRoad
+    ? darkField
+      ? 'rgba(255, 210, 63, 0.88)'
+      : 'rgba(196, 44, 97, 0.82)'
+    : 'rgba(226, 232, 240, 0.58)';
+
+  ctx.save();
+  ctx.lineCap = 'round';
+
+  // Top road contact line with subtle halo
+  ctx.beginPath();
+  ctx.moveTo(0, gy);
+  ctx.lineTo(w, gy);
+  ctx.strokeStyle = halo;
+  ctx.lineWidth = 3.5;
+  ctx.stroke();
+  ctx.strokeStyle = lineInk;
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  const spacing = Math.max(28, w * 0.065);
+  const pxPerMeter = w / Math.max(domainWidthM, 1);
+  const offset =
+    rollingRoad && !reducedMotion
+      ? (((simTime * groundSpeedMs * pxPerMeter) % spacing) + spacing) % spacing
+      : 0;
+
+  if (rollingRoad) {
+    // Moving rolling-road belt dashes + chevrons along the ground slab
+    const dashLen = Math.min(18, spacing * 0.34);
+    const ty = gy + bandH * 0.55;
+    ctx.beginPath();
+    for (let x = -spacing + offset; x < w + spacing; x += spacing) {
+      ctx.moveTo(x, ty);
+      ctx.lineTo(x + dashLen, ty);
+      // Small directional chevron indicating moving belt direction
+      const dir = groundSpeedMs >= 0 ? 1 : -1;
+      const tipX = dir > 0 ? x + dashLen : x;
+      ctx.moveTo(tipX - dir * 3.5, ty - 2.6);
+      ctx.lineTo(tipX, ty);
+      ctx.lineTo(tipX - dir * 3.5, ty + 2.6);
+    }
+    ctx.strokeStyle = halo;
+    ctx.lineWidth = 3.6;
+    ctx.stroke();
+    ctx.strokeStyle = dashInk;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  } else {
+    // Stationary fixed-ground diagonal hatch marks (high contrast over the dark solid ground slab)
+    const hatchStep = Math.max(15, w * 0.028);
+    ctx.beginPath();
+    for (let x = 0; x < w + hatchStep; x += hatchStep) {
+      ctx.moveTo(x, gy + 2);
+      ctx.lineTo(x - 7, gy + bandH * 0.86);
+    }
+    ctx.strokeStyle = dashInk;
+    ctx.lineWidth = 1.45;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawVehicleWheels(
+  ctx: CanvasRenderingContext2D,
+  wheels: WheelAnchor[],
+  w: number,
+  h: number,
+  rollingRoad: boolean,
+  groundSpeedMs: number,
+  simTime: number,
+  domainWidthM: number,
+  darkField: boolean,
+  reducedMotion: boolean
+) {
+  const aspect = w / Math.max(h, 1);
+  const halo = darkField ? 'rgba(9, 12, 17, 0.85)' : 'rgba(255, 255, 255, 0.88)';
+  const tireOuter = darkField ? '#F8FAFC' : '#2B1A10';
+  const tireFill = darkField ? 'rgba(15, 23, 42, 0.92)' : 'rgba(43, 26, 16, 0.9)';
+  const rimStroke = darkField ? '#E2E8F0' : '#F8FAFC';
+  const hubAccent = rollingRoad ? '#FFD23F' : '#94A3B8';
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  for (const wh of wheels) {
+    const cx = wh.cx * w;
+    const cy = wh.cy * h;
+    const rOuter = Math.max(8, wh.r * h);
+    const rRim = rOuter * 0.58;
+    const rHub = Math.max(2.2, rOuter * 0.16);
+    const angle = rollingRoad
+      ? computeWheelAngle(simTime, groundSpeedMs, domainWidthM, wh.r, aspect, reducedMotion)
+      : 0;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+
+    // Outer tire halo + crisp rubber ring
+    ctx.beginPath();
+    ctx.arc(0, 0, rOuter, 0, Math.PI * 2);
+    ctx.fillStyle = tireFill;
+    ctx.fill();
+    ctx.strokeStyle = halo;
+    ctx.lineWidth = 3.2;
+    ctx.stroke();
+    ctx.strokeStyle = tireOuter;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // Inner alloy rim ring
+    ctx.beginPath();
+    ctx.arc(0, 0, rRim, 0, Math.PI * 2);
+    ctx.strokeStyle = rimStroke;
+    ctx.lineWidth = Math.max(1.3, rOuter * 0.085);
+    ctx.stroke();
+
+    // 5 crisp rotating spokes (plus 1 bright index spoke so spin vs stationary is unmistakable!)
+    ctx.save();
+    ctx.rotate(angle);
+    for (let i = 0; i < 5; i++) {
+      const a = (i * Math.PI * 2) / 5;
+      const sx = Math.cos(a);
+      const sy = Math.sin(a);
+      ctx.beginPath();
+      ctx.moveTo(sx * rHub, sy * rHub);
+      ctx.lineTo(sx * (rRim - 0.8), sy * (rRim - 0.8));
+      ctx.strokeStyle = i === 0 ? hubAccent : rimStroke;
+      ctx.lineWidth = i === 0 ? Math.max(2.0, rOuter * 0.11) : Math.max(1.3, rOuter * 0.075);
+      ctx.stroke();
+    }
+    // Subtle tire sidewall rotation tick near outer tread
+    ctx.beginPath();
+    ctx.arc(0, 0, (rOuter + rRim) * 0.5, -0.22, 0.22);
+    ctx.strokeStyle = hubAccent;
+    ctx.lineWidth = Math.max(1.4, rOuter * 0.07);
+    ctx.stroke();
+    ctx.restore();
+
+    // Center hub cap
+    ctx.beginPath();
+    ctx.arc(0, 0, rHub, 0, Math.PI * 2);
+    ctx.fillStyle = hubAccent;
+    ctx.fill();
+    ctx.strokeStyle = '#18181B';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+function drawAeroForceVector(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  stats: SimStats,
+  anchor: ForceAnchor,
+  darkField: boolean,
+  compact: boolean
+) {
+  const scale = compact ? 0.78 : 1;
+  // Clamp origin well clear of top-left HUD, top-right badge, and bottom bars
+  const minX = compact ? 64 : 110;
+  const maxX = w - (compact ? 74 : 120);
+  const minY = compact ? 48 : 74;
+  const maxY = h - (compact ? 46 : 76);
+  const ox = Math.max(minX, Math.min(maxX, anchor.x * w));
+  const oy = Math.max(minY, Math.min(maxY, anchor.y * h));
+
+  const cd = Number.isFinite(stats.cd) ? stats.cd : 0;
+  const cl = Number.isFinite(stats.cl) ? stats.cl : 0;
+  const liftState = liftDirectionLabel(cl);
+
+  const halo = darkField ? 'rgba(9, 12, 17, 0.90)' : 'rgba(255, 255, 255, 0.92)';
+  const dragColor = darkField ? '#FBBF24' : '#B45309';
+  const liftColor =
+    liftState === 'Lift'
+      ? darkField
+        ? '#FB7185'
+        : '#BE123C'
+      : liftState === 'Downforce'
+        ? darkField
+          ? '#38BDF8'
+          : '#0369A1'
+        : darkField
+          ? '#CBD5E1'
+          : '#475569';
+
+  const maxFyLen = (compact ? 26 : 40) * scale;
+  const minFyLen = (compact ? 14 : 20) * scale;
+  const fyMag =
+    liftState === 'Neutral'
+      ? 0
+      : Math.min(maxFyLen, minFyLen + Math.min(1.5, Math.abs(cl)) * (maxFyLen - minFyLen) * 0.7);
+  const fyDir = liftState === 'Lift' ? -1 : 1; // screen -y = up (Lift), +y = down (Downforce)
+
+  const maxFxLen = (compact ? 30 : 48) * scale;
+  const fxLen = Math.min(maxFxLen, (14 + Math.min(2.0, Math.abs(cd)) * 16) * scale);
+
+  const drawHaloArrow = (
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    color: string,
+    lineWidth: number
+  ) => {
+    const ang = Math.atan2(y1 - y0, x1 - x0);
+    const head = (compact ? 6.5 : 8.5) * scale;
+    const drawPath = () => {
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.moveTo(x1 - Math.cos(ang - 0.52) * head, y1 - Math.sin(ang - 0.52) * head);
+      ctx.lineTo(x1, y1);
+      ctx.lineTo(x1 - Math.cos(ang + 0.52) * head, y1 - Math.sin(ang + 0.52) * head);
+    };
+    drawPath();
+    ctx.strokeStyle = halo;
+    ctx.lineWidth = lineWidth + 3.2;
+    ctx.stroke();
+    drawPath();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  };
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // Horizontal drag vector F_x (streamwise right)
+  if (Math.abs(cd) > 0.005) {
+    drawHaloArrow(ox, oy, ox + fxLen, oy, dragColor, 2.5 * scale);
+  }
+
+  // Vertical stability vector F_y (Lift UP / Downforce DOWN)
+  if (liftState !== 'Neutral') {
+    drawHaloArrow(ox, oy, ox, oy + fyDir * fyMag, liftColor, 3.0 * scale);
+  }
+
+  // Anchor node dot
+  ctx.beginPath();
+  ctx.arc(ox, oy, 3.6 * scale, 0, Math.PI * 2);
+  ctx.fillStyle = '#FFD23F';
+  ctx.fill();
+  ctx.strokeStyle = '#18181B';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Crisp haloed labels (readable over Light, Tunnel & Thermal IR without hover)
+  const fontSize = Math.round(10.5 * scale);
+  ctx.font = `700 ${fontSize}px ui-rounded, "SF Pro Rounded", system-ui, sans-serif`;
+  ctx.textBaseline = 'middle';
+
+  const drawHaloText = (text: string, tx: number, ty: number, color: string, align: CanvasTextAlign) => {
+    const padX = compact ? 42 : 58;
+    const cx = Math.max(padX, Math.min(w - padX, tx));
+    const cy = Math.max(22, Math.min(h - 22, ty));
+    ctx.textAlign = align;
+    ctx.strokeStyle = halo;
+    ctx.lineWidth = 3.8;
+    ctx.strokeText(text, cx, cy);
+    ctx.fillStyle = color;
+    ctx.fillText(text, cx, cy);
+  };
+
+  const liftText =
+    liftState === 'Neutral'
+      ? `NET Cl ${formatAeroCoeff(cl, true)}`
+      : `${liftState.toUpperCase()} ${formatAeroCoeff(cl, true)}`;
+  const liftLabelY =
+    liftState === 'Lift'
+      ? oy - fyMag - 11 * scale
+      : liftState === 'Downforce'
+        ? oy + fyMag + 12 * scale
+        : oy - 14 * scale;
+  drawHaloText(liftText, ox, liftLabelY, liftColor, 'center');
+
+  if (Math.abs(cd) > 0.005) {
+    drawHaloText(`Cd ${formatAeroCoeff(cd)}`, ox + fxLen + 7 * scale, oy, dragColor, 'left');
+  }
+
+  ctx.restore();
 }

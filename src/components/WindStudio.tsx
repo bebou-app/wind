@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Canvas2DFluidFallback } from '@/lib/fallbackRenderer';
 import {
   DEFAULT_SHADER_FX,
@@ -9,10 +9,12 @@ import {
   SHADER_PRESETS,
   createFixture,
   cycleOpenRatio,
+  formatAeroCoeff,
   formatSpeed,
   formatTemp,
   formatTempShort,
   hitTestCanvas,
+  liftDirectionLabel,
   openStateLabel,
   parseSerializedScene,
   serializeScene,
@@ -37,6 +39,7 @@ import {
   type FixtureKind,
   type FloorplanImportConfig,
   type FocusSpotConfig,
+  type ForceAnchor,
   type PointSample,
   type PresetScene,
   type RoomLabel,
@@ -53,6 +56,7 @@ import {
   type VisualTheme,
   type WallSegment,
   type WallVisibility,
+  type WheelAnchor,
   type WipeMode,
   type WipeState,
   type WipeViewMode,
@@ -76,6 +80,8 @@ interface PendingSceneBoot {
   probes: SensorProbe[];
   solidGroundY: number;
   solidCeilingY: number;
+  rollingRoad: boolean;
+  preserveAirGapCells: number;
   prewarmSec: number;
 }
 
@@ -248,6 +254,8 @@ export interface WindStudioHandle {
   resetCueLog: () => void;
   setEnv: (patch: Partial<EnvSettings>) => void;
   getEnv: () => EnvSettings;
+  setRollingRoad: (enabled: boolean) => void;
+  getRollingRoad: () => boolean;
   setFixture: (idOrLabel: number | string, patch: Partial<Fixture>) => boolean;
   setFixtures: (fixtures: Fixture[]) => void;
   getFixtures: () => Fixture[];
@@ -398,6 +406,14 @@ const DEFAULT_STATS: SimStats = {
   stagnantPct: 0,
   smokeAvg: 0,
   wakeDragProxy: 0,
+  cd: 0,
+  cdFront: 0,
+  cdRear: 0,
+  cl: 0,
+  forceX: 0,
+  forceY: 0,
+  minAirGapCells: 0,
+  movingGroundSpeed: 0,
 };
 
 const VIEW_MODES: Array<{ id: ViewMode; label: string; keyHint: string }> = [
@@ -536,6 +552,20 @@ export function WindStudio() {
   const [decor, setDecor] = useState<SceneDecor[]>(() =>
     (initialPreset.decor ?? []).map((d) => ({ ...d }))
   );
+  const [windTunnel, setWindTunnel] = useState<boolean>(() => Boolean(initialPreset.windTunnel));
+  const [rollingRoad, setRollingRoad] = useState<boolean>(() => Boolean(initialPreset.rollingRoad));
+  const [solidGroundY, setSolidGroundY] = useState<number>(() => initialPreset.solidGroundY ?? 1.0);
+  const [solidCeilingY, setSolidCeilingY] = useState<number>(() => initialPreset.solidCeilingY ?? 0.0);
+  const [preserveAirGapCells, setPreserveAirGapCells] = useState<number>(
+    () => initialPreset.preserveAirGapCells ?? 0
+  );
+  const [wheels, setWheels] = useState<WheelAnchor[]>(() =>
+    (initialPreset.wheels ?? []).map((w) => ({ ...w }))
+  );
+  const [forceAnchor, setForceAnchor] = useState<ForceAnchor | null>(() =>
+    initialPreset.forceAnchor ? { ...initialPreset.forceAnchor } : null
+  );
+  const [reducedMotion, setReducedMotion] = useState<boolean>(false);
 
   const [viewMode, setViewMode] = useState<ViewMode>(initialPreset.defaultView);
   const [theme, setTheme] = useState<VisualTheme>('light');
@@ -579,6 +609,13 @@ export function WindStudio() {
     }));
     const nextRooms = p.rooms.map((r) => ({ ...r }));
     const nextDecor = (p.decor ?? []).map((d) => ({ ...d }));
+    const nextWindTunnel = Boolean(p.windTunnel);
+    const nextRollingRoad = Boolean(p.rollingRoad);
+    const nextSolidGroundY = p.solidGroundY ?? 1.0;
+    const nextSolidCeilingY = p.solidCeilingY ?? 0.0;
+    const nextAirGap = p.preserveAirGapCells ?? 0;
+    const nextWheels = (p.wheels ?? []).map((w) => ({ ...w }));
+    const nextForceAnchor = p.forceAnchor ? { ...p.forceAnchor } : null;
 
     if (p.id !== initialPreset.id) {
       setPresetId(p.id);
@@ -588,6 +625,13 @@ export function WindStudio() {
       setProbes(nextProbes);
       setRooms(nextRooms);
       setDecor(nextDecor);
+      setWindTunnel(nextWindTunnel);
+      setRollingRoad(nextRollingRoad);
+      setSolidGroundY(nextSolidGroundY);
+      setSolidCeilingY(nextSolidCeilingY);
+      setPreserveAirGapCells(nextAirGap);
+      setWheels(nextWheels);
+      setForceAnchor(nextForceAnchor);
       setSelectedId(bootCfg.showChrome ? (nextFixtures[0]?.id ?? null) : null);
     } else if (!bootCfg.showChrome) {
       setSelectedId(null);
@@ -622,6 +666,13 @@ export function WindStudio() {
     stateRef.current.probes = nextProbes;
     stateRef.current.rooms = nextRooms;
     stateRef.current.decor = nextDecor;
+    stateRef.current.windTunnel = nextWindTunnel;
+    stateRef.current.rollingRoad = nextRollingRoad;
+    stateRef.current.solidGroundY = nextSolidGroundY;
+    stateRef.current.solidCeilingY = nextSolidCeilingY;
+    stateRef.current.preserveAirGapCells = nextAirGap;
+    stateRef.current.wheels = nextWheels;
+    stateRef.current.forceAnchor = nextForceAnchor;
     stateRef.current.viewMode = bootCfg.view;
     stateRef.current.theme = bootCfg.theme;
     stateRef.current.units = bootCfg.units;
@@ -666,6 +717,19 @@ export function WindStudio() {
       stateRef.current.selectedId = null;
     }
   }, [initialPreset.id]);
+
+  // Respect OS prefers-reduced-motion for spinning wheels & moving belt dashes
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => {
+      setReducedMotion(mq.matches);
+      stateRef.current.reducedMotion = mq.matches;
+    };
+    sync();
+    mq.addEventListener?.('change', sync);
+    return () => mq.removeEventListener?.('change', sync);
+  }, []);
 
   // Live telemetry
   const [stats, setStats] = useState<SimStats>(DEFAULT_STATS);
@@ -721,6 +785,16 @@ export function WindStudio() {
     probes,
     rooms,
     decor,
+    windTunnel,
+    rollingRoad,
+    solidGroundY,
+    solidCeilingY,
+    preserveAirGapCells,
+    wheels,
+    forceAnchor,
+    reducedMotion,
+    hudStats: { ...DEFAULT_STATS } as SimStats,
+    hudProbeSamples: new Map<number, PointSample>(),
     viewMode,
     theme,
     units,
@@ -819,6 +893,14 @@ export function WindStudio() {
   stateRef.current.probes = probes;
   stateRef.current.rooms = rooms;
   stateRef.current.decor = decor;
+  stateRef.current.windTunnel = windTunnel;
+  stateRef.current.rollingRoad = rollingRoad;
+  stateRef.current.solidGroundY = solidGroundY;
+  stateRef.current.solidCeilingY = solidCeilingY;
+  stateRef.current.preserveAirGapCells = preserveAirGapCells;
+  stateRef.current.wheels = wheels;
+  stateRef.current.forceAnchor = forceAnchor;
+  stateRef.current.reducedMotion = reducedMotion;
   stateRef.current.viewMode = viewMode;
   stateRef.current.theme = theme;
   stateRef.current.units = units;
@@ -843,6 +925,12 @@ export function WindStudio() {
   stateRef.current.importConfig = importConfig;
   stateRef.current.directorActive = directorActive;
   stateRef.current.directorCaption = directorCaption;
+
+  // Lock canvas overlay stats & probe speeds 1:1 to the exact DOM-committed React HUD/Inspector state
+  useLayoutEffect(() => {
+    stateRef.current.hudStats = stats;
+    stateRef.current.hudProbeSamples = probeSamples;
+  }, [stats, probeSamples]);
 
   // Pointer drag state (tracks lastTs for 60Hz/120Hz ProMotion frame-rate-independent wand)
   const dragRef = useRef<{
@@ -877,14 +965,17 @@ export function WindStudio() {
       nextFixtures: Fixture[],
       resetFluid: boolean,
       keepImportedImage = false,
-      solidGroundY = 1.0,
-      solidCeilingY = 0.0
+      nextSolidGroundY = 1.0,
+      nextSolidCeilingY = 0.0,
+      nextRollingRoad = false,
+      nextPreserveAirGapCells = 0
     ) => {
       const eng = engineRef.current;
       if (!eng) return;
       eng.setEnvironment(nextEnv);
-      eng.setSolidGroundY(solidGroundY);
-      eng.setSolidCeilingY(solidCeilingY);
+      eng.setSolidGroundY(nextSolidGroundY);
+      eng.setSolidCeilingY(nextSolidCeilingY);
+      eng.setMovingGround(nextRollingRoad);
       if (keepImportedImage && importedImageRef.current) {
         const src = importedImageRef.current;
         const cfg = stateRef.current.importConfig;
@@ -908,6 +999,9 @@ export function WindStudio() {
           eng.paintWallSegment(w.x0, w.y0, w.x1, w.y1, w.thickness ?? 1.5, true);
         }
       }
+      if (nextPreserveAirGapCells > 0) {
+        eng.preserveAirGap(nextPreserveAirGapCells, 4);
+      }
       eng.setFixtures(nextFixtures);
       if (resetFluid) {
         eng.resetFields(nextEnv.indoorInitTemp, nextEnv.indoorInitRh);
@@ -918,7 +1012,9 @@ export function WindStudio() {
       // Flush HUD, hover readout, and probe caches synchronously to prevent cross-preset ghosting
       stateRef.current.hoverSample = null;
       setHoverSample(null);
-      setStats({ ...eng.readStats() });
+      const syncedStats = { ...eng.readStats() };
+      stateRef.current.hudStats = syncedStats;
+      setStats(syncedStats);
       const freshProbes = new Map<number, PointSample>();
       for (const pr of stateRef.current.probes) {
         freshProbes.set(pr.id, eng.samplePoint(pr.x, pr.y));
@@ -952,6 +1048,13 @@ export function WindStudio() {
       const nextBackdrop = preset.backdropUrl ?? null;
       const nextWallVis: WallVisibility =
         preset.defaultWallVisibility ?? (nextBackdrop ? 'hidden' : 'solid');
+      const nextWindTunnel = Boolean(preset.windTunnel);
+      const nextRollingRoad = Boolean(preset.rollingRoad);
+      const nextSolidGroundY = preset.solidGroundY ?? 1.0;
+      const nextSolidCeilingY = preset.solidCeilingY ?? 0.0;
+      const nextAirGap = preset.preserveAirGapCells ?? 0;
+      const nextWheels = (preset.wheels ?? []).map((w) => ({ ...w }));
+      const nextForceAnchor = preset.forceAnchor ? { ...preset.forceAnchor } : null;
 
       setEnv(nextEnv);
       setWalls(nextWalls);
@@ -959,6 +1062,13 @@ export function WindStudio() {
       setProbes(nextProbes);
       setRooms(nextRooms);
       setDecor(nextDecor);
+      setWindTunnel(nextWindTunnel);
+      setRollingRoad(nextRollingRoad);
+      setSolidGroundY(nextSolidGroundY);
+      setSolidCeilingY(nextSolidCeilingY);
+      setPreserveAirGapCells(nextAirGap);
+      setWheels(nextWheels);
+      setForceAnchor(nextForceAnchor);
       setBackdropUrl(nextBackdrop);
       setWallVisibility(nextWallVis);
       stateRef.current.env = nextEnv;
@@ -966,6 +1076,13 @@ export function WindStudio() {
       stateRef.current.probes = nextProbes;
       stateRef.current.rooms = nextRooms;
       stateRef.current.decor = nextDecor;
+      stateRef.current.windTunnel = nextWindTunnel;
+      stateRef.current.rollingRoad = nextRollingRoad;
+      stateRef.current.solidGroundY = nextSolidGroundY;
+      stateRef.current.solidCeilingY = nextSolidCeilingY;
+      stateRef.current.preserveAirGapCells = nextAirGap;
+      stateRef.current.wheels = nextWheels;
+      stateRef.current.forceAnchor = nextForceAnchor;
       stateRef.current.backdropUrl = nextBackdrop;
       stateRef.current.wallVisibility = nextWallVis;
       setViewMode(preset.defaultView);
@@ -973,8 +1090,6 @@ export function WindStudio() {
       const nextSelected = stateRef.current.showChrome ? (nextFixtures[0]?.id ?? null) : null;
       setSelectedId(nextSelected);
       stateRef.current.selectedId = nextSelected;
-      const nextSolidGroundY = preset.solidGroundY ?? 1.0;
-      const nextSolidCeilingY = preset.solidCeilingY ?? 0.0;
       const targetDims = gridDimsForAspect(preset.aspect === '9:16' ? '9:16' : '16:10');
       if (
         targetDims.nx !== gridDimsRef.current.nx ||
@@ -987,6 +1102,8 @@ export function WindStudio() {
           probes: nextProbes,
           solidGroundY: nextSolidGroundY,
           solidCeilingY: nextSolidCeilingY,
+          rollingRoad: nextRollingRoad,
+          preserveAirGapCells: nextAirGap,
           prewarmSec: 0,
         };
         gridDimsRef.current = targetDims;
@@ -996,7 +1113,17 @@ export function WindStudio() {
           gridDimsRef.current = targetDims;
           setGridDims(targetDims);
         }
-        syncSceneToEngine(nextEnv, nextWalls, nextFixtures, true, false, nextSolidGroundY, nextSolidCeilingY);
+        syncSceneToEngine(
+          nextEnv,
+          nextWalls,
+          nextFixtures,
+          true,
+          false,
+          nextSolidGroundY,
+          nextSolidCeilingY,
+          nextRollingRoad,
+          nextAirGap
+        );
       }
       if (updateUrl && typeof window !== 'undefined') {
         const url = new URL(window.location.href);
@@ -1031,6 +1158,13 @@ export function WindStudio() {
       const nextWallVis: WallVisibility =
         ('defaultWallVisibility' in scene && scene.defaultWallVisibility) ||
         (nextBackdrop ? 'hidden' : 'solid');
+      const nextWindTunnel = Boolean(scene.windTunnel);
+      const nextRollingRoad = Boolean(scene.rollingRoad);
+      const nextSolidGroundY = scene.solidGroundY ?? 1.0;
+      const nextSolidCeilingY = scene.solidCeilingY ?? 0.0;
+      const nextAirGap = scene.preserveAirGapCells ?? 0;
+      const nextWheels = (scene.wheels ?? []).map((w) => ({ ...w }));
+      const nextForceAnchor = scene.forceAnchor ? { ...scene.forceAnchor } : null;
 
       setEnv(nextEnv);
       setWalls(nextWalls);
@@ -1038,6 +1172,13 @@ export function WindStudio() {
       setProbes(nextProbes);
       setRooms(nextRooms);
       setDecor(nextDecor);
+      setWindTunnel(nextWindTunnel);
+      setRollingRoad(nextRollingRoad);
+      setSolidGroundY(nextSolidGroundY);
+      setSolidCeilingY(nextSolidCeilingY);
+      setPreserveAirGapCells(nextAirGap);
+      setWheels(nextWheels);
+      setForceAnchor(nextForceAnchor);
       setBackdropUrl(nextBackdrop);
       setWallVisibility(nextWallVis);
       stateRef.current.env = nextEnv;
@@ -1045,6 +1186,13 @@ export function WindStudio() {
       stateRef.current.probes = nextProbes;
       stateRef.current.rooms = nextRooms;
       stateRef.current.decor = nextDecor;
+      stateRef.current.windTunnel = nextWindTunnel;
+      stateRef.current.rollingRoad = nextRollingRoad;
+      stateRef.current.solidGroundY = nextSolidGroundY;
+      stateRef.current.solidCeilingY = nextSolidCeilingY;
+      stateRef.current.preserveAirGapCells = nextAirGap;
+      stateRef.current.wheels = nextWheels;
+      stateRef.current.forceAnchor = nextForceAnchor;
       stateRef.current.backdropUrl = nextBackdrop;
       stateRef.current.wallVisibility = nextWallVis;
       if ('defaultView' in scene && scene.defaultView) {
@@ -1054,8 +1202,6 @@ export function WindStudio() {
       const nextSelected = stateRef.current.showChrome ? (nextFixtures[0]?.id ?? null) : null;
       setSelectedId(nextSelected);
       stateRef.current.selectedId = nextSelected;
-      const nextSolidGroundY = scene.solidGroundY ?? 1.0;
-      const nextSolidCeilingY = scene.solidCeilingY ?? 0.0;
       const targetDims = gridDimsForAspect(scene.aspect === '9:16' ? '9:16' : '16:10');
       if (
         targetDims.nx !== gridDimsRef.current.nx ||
@@ -1068,6 +1214,8 @@ export function WindStudio() {
           probes: nextProbes,
           solidGroundY: nextSolidGroundY,
           solidCeilingY: nextSolidCeilingY,
+          rollingRoad: nextRollingRoad,
+          preserveAirGapCells: nextAirGap,
           prewarmSec: 0,
         };
         gridDimsRef.current = targetDims;
@@ -1077,7 +1225,17 @@ export function WindStudio() {
           gridDimsRef.current = targetDims;
           setGridDims(targetDims);
         }
-        syncSceneToEngine(nextEnv, nextWalls, nextFixtures, true, false, nextSolidGroundY, nextSolidCeilingY);
+        syncSceneToEngine(
+          nextEnv,
+          nextWalls,
+          nextFixtures,
+          true,
+          false,
+          nextSolidGroundY,
+          nextSolidCeilingY,
+          nextRollingRoad,
+          nextAirGap
+        );
       }
     },
     [syncSceneToEngine]
@@ -1139,6 +1297,20 @@ export function WindStudio() {
       setRooms([]);
       setDecor([]);
       stateRef.current.decor = [];
+      setWindTunnel(false);
+      setRollingRoad(false);
+      setSolidGroundY(1.0);
+      setSolidCeilingY(0.0);
+      setPreserveAirGapCells(0);
+      setWheels([]);
+      setForceAnchor(null);
+      stateRef.current.windTunnel = false;
+      stateRef.current.rollingRoad = false;
+      stateRef.current.solidGroundY = 1.0;
+      stateRef.current.solidCeilingY = 0.0;
+      stateRef.current.preserveAirGapCells = 0;
+      stateRef.current.wheels = [];
+      stateRef.current.forceAnchor = null;
       setBackdropUrl(null);
       stateRef.current.backdropUrl = null;
       setWalls([]);
@@ -1171,6 +1343,7 @@ export function WindStudio() {
       if (eng) {
         eng.setEnvironment(cleanEnv);
         eng.setSolidGroundY(1.0);
+        eng.setMovingGround(false);
         const thresh = eng.importFloorplan(
           rgba,
           cw,
@@ -1272,6 +1445,11 @@ export function WindStudio() {
     engineRef.current?.setEnvironment(env);
   }, [env]);
 
+  // Sync rolling-road boundary condition live to WASM
+  useEffect(() => {
+    engineRef.current?.setMovingGround(rollingRoad);
+  }, [rollingRoad]);
+
   // Sync fixture edits live to WASM
   useEffect(() => {
     engineRef.current?.setFixtures(fixtures);
@@ -1322,14 +1500,20 @@ export function WindStudio() {
       const sceneProbes = pending ? pending.probes : bootCfg!.preset.probes;
       const sceneSolidGroundY = pending ? pending.solidGroundY : (bootCfg!.preset.solidGroundY ?? 1.0);
       const sceneSolidCeilingY = pending ? pending.solidCeilingY : (bootCfg!.preset.solidCeilingY ?? 0.0);
+      const sceneRollingRoad = pending ? pending.rollingRoad : Boolean(bootCfg!.preset.rollingRoad);
+      const sceneAirGap = pending ? pending.preserveAirGapCells : (bootCfg!.preset.preserveAirGapCells ?? 0);
       const scenePrewarmSec = pending ? pending.prewarmSec : bootCfg!.prewarmSec;
 
       engine.setEnvironment(sceneEnv);
       engine.setSolidGroundY(sceneSolidGroundY);
       engine.setSolidCeilingY(sceneSolidCeilingY);
+      engine.setMovingGround(sceneRollingRoad);
       engine.clearWalls();
       for (const w of sceneWalls) {
         engine.paintWallSegment(w.x0, w.y0, w.x1, w.y1, w.thickness ?? 1.5, true);
+      }
+      if (sceneAirGap > 0) {
+        engine.preserveAirGap(sceneAirGap, 4);
       }
       engine.setFixtures(sceneFixtures);
       engine.resetFields(sceneEnv.indoorInitTemp, sceneEnv.indoorInitRh);
@@ -1357,7 +1541,9 @@ export function WindStudio() {
       } else {
         engine.step(0.65, 8);
       }
-      setStats({ ...engine.readStats() });
+      const initStats = { ...engine.readStats() };
+      stateRef.current.hudStats = initStats;
+      setStats(initStats);
       const initProbes = new Map<number, PointSample>();
       for (const pr of sceneProbes) {
         initProbes.set(pr.id, engine.samplePoint(pr.x, pr.y));
@@ -1582,7 +1768,32 @@ export function WindStudio() {
             st.probeSamples.set(pr.id, engine.samplePoint(pr.x, pr.y));
           }
 
-          // Render crisp vector architectural overlay
+          // Throttle React UI telemetry updates to ~5 Hz; canvas reads DOM-committed hudStats/hudProbeSamples 1:1
+          if (now - lastStatsTs > 190) {
+            lastStatsTs = now;
+            setStats({ ...curStats });
+            setHoverSample(st.hoverSample ? { ...st.hoverSample } : null);
+            setProbeSamples(new Map(st.probeSamples));
+            if (recorderRef.current) {
+              setRecordSec(Math.floor((now - recordStartRef.current) / 1000));
+            }
+            if (!st.paused && st.probes.length > 0) {
+              setProbes((prev) =>
+                prev.map((p) => {
+                  const sp = st.probeSamples.get(p.id);
+                  if (!sp) return p;
+                  return {
+                    ...p,
+                    historyTemp: [...p.historyTemp.slice(-(MAX_HISTORY - 1)), sp.temp],
+                    historyRh: [...p.historyRh.slice(-(MAX_HISTORY - 1)), sp.rh],
+                    historySpeed: [...p.historySpeed.slice(-(MAX_HISTORY - 1)), sp.speed],
+                  };
+                })
+              );
+            }
+          }
+
+          // Render crisp vector architectural overlay (uses DOM-committed stats & probes for 0-frame desync!)
           const octx = overlayCanvas.getContext('2d');
           if (octx) {
             drawOverlay(octx, {
@@ -1597,11 +1808,19 @@ export function WindStudio() {
               units: st.units,
               camera: st.camera,
               env: st.env,
+              stats: st.hudStats,
+              windTunnel: st.windTunnel,
+              rollingRoad: st.rollingRoad,
+              solidGroundY: st.solidGroundY,
+              solidCeilingY: st.solidCeilingY,
+              wheels: st.wheels,
+              forceAnchor: st.forceAnchor ?? undefined,
+              reducedMotion: st.reducedMotion,
               fixtures: st.fixtures,
               selectedId: st.selectedId,
               hoveredId: st.hoveredId,
               probes: st.probes,
-              probeSamples: st.probeSamples,
+              probeSamples: st.hudProbeSamples.size > 0 ? st.hudProbeSamples : st.probeSamples,
               rooms: st.rooms,
               decor: st.decor,
               hoverPos: st.hoverPos,
@@ -1634,31 +1853,6 @@ export function WindStudio() {
               cap,
               st.backdropUrl ? backdropImgRef.current : null
             );
-          }
-
-          // Throttle React UI telemetry updates to ~5 Hz
-          if (now - lastStatsTs > 190) {
-            lastStatsTs = now;
-            setStats({ ...curStats });
-            setHoverSample(st.hoverSample ? { ...st.hoverSample } : null);
-            setProbeSamples(new Map(st.probeSamples));
-            if (recorderRef.current) {
-              setRecordSec(Math.floor((now - recordStartRef.current) / 1000));
-            }
-            if (!st.paused && st.probes.length > 0) {
-              setProbes((prev) =>
-                prev.map((p) => {
-                  const sp = st.probeSamples.get(p.id);
-                  if (!sp) return p;
-                  return {
-                    ...p,
-                    historyTemp: [...p.historyTemp.slice(-(MAX_HISTORY - 1)), sp.temp],
-                    historyRh: [...p.historyRh.slice(-(MAX_HISTORY - 1)), sp.rh],
-                    historySpeed: [...p.historySpeed.slice(-(MAX_HISTORY - 1)), sp.speed],
-                  };
-                })
-              );
-            }
           }
         }
       };
@@ -1718,6 +1912,7 @@ export function WindStudio() {
         }
       }
       const snap = readSnapshot();
+      stateRef.current.hudStats = snap.stats;
       setStats(snap.stats);
       setProbeSamples(new Map(stateRef.current.probeSamples));
       return snap;
@@ -2154,6 +2349,13 @@ export function WindStudio() {
         engineRef.current?.setEnvironment(next);
       },
       getEnv: () => ({ ...stateRef.current.env }),
+      setRollingRoad: (enabled) => {
+        const next = Boolean(enabled);
+        stateRef.current.rollingRoad = next;
+        setRollingRoad(next);
+        engineRef.current?.setMovingGround(next);
+      },
+      getRollingRoad: () => stateRef.current.rollingRoad,
       setFixture: (idOrLabel, patch) => {
         let matched = false;
         const targetLower = typeof idOrLabel === 'string' ? idOrLabel.toLowerCase() : '';
@@ -2608,7 +2810,15 @@ export function WindStudio() {
 
   // JSON scene export / import
   const handleExportJson = () => {
-    const json = serializeScene(presetId, env, walls, fixtures, probes, rooms, decor);
+    const json = serializeScene(presetId, env, walls, fixtures, probes, rooms, decor, {
+      solidGroundY,
+      solidCeilingY,
+      windTunnel,
+      rollingRoad,
+      preserveAirGapCells,
+      wheels,
+      forceAnchor: forceAnchor ?? undefined,
+    });
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -2729,8 +2939,15 @@ export function WindStudio() {
                   </option>
                 ))}
               </optgroup>
+              <optgroup label="Wind Tunnel">
+                {PRESET_SCENES.filter((p) => Boolean(p.windTunnel)).map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </optgroup>
               <optgroup label="Physics & Landmarks">
-                {PRESET_SCENES.filter((p) => p.category === 'physics').map((p) => (
+                {PRESET_SCENES.filter((p) => p.category === 'physics' && !p.windTunnel).map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name}
                   </option>
@@ -2893,33 +3110,81 @@ export function WindStudio() {
           <div className="stage-wrap">
             {/* Top-Left High-Contrast Telemetry Anchor Card */}
             {showChrome && (
-              <div className="hud-anchor" aria-label="Indoor climate summary">
-                <div className="hud-metric">
-                  <span className="hud-k">INDOOR</span>
-                  <strong className="hud-v">{formatTemp(stats.avgTemp, units, 1)}</strong>
-                </div>
-                <div className="hud-sep" />
-                <div className="hud-metric">
-                  <span className="hud-k">HUMIDITY</span>
-                  <strong className="hud-v">{Math.round(stats.avgRh)}%</strong>
-                </div>
-                <div className="hud-sep" />
-                <div className="hud-metric">
-                  <span className="hud-k">PEAK AIR</span>
-                  <strong className="hud-v">{formatSpeed(stats.maxSpeed, units, 1)}</strong>
-                </div>
-                <div className="hud-sep" />
-                <div className="hud-metric">
-                  <span className="hud-k">COMFORT</span>
-                  <strong className="hud-v">{Math.round(stats.comfortPct)}%</strong>
-                </div>
-                {stats.condensationPct > 1.5 && (
+              <div
+                className={`hud-anchor ${windTunnel ? 'hud-aero' : ''}`}
+                aria-label={windTunnel ? 'Aerodynamic telemetry summary' : 'Indoor climate summary'}
+              >
+                {windTunnel ? (
+                  (() => {
+                    const liftDir = liftDirectionLabel(stats.cl);
+                    const liftClass =
+                      liftDir === 'Lift'
+                        ? 'hud-lift'
+                        : liftDir === 'Downforce'
+                          ? 'hud-downforce'
+                          : '';
+                    return (
+                      <>
+                        <div className="hud-metric">
+                          <span className="hud-k">DRAG Cd</span>
+                          <strong className="hud-v">{formatAeroCoeff(stats.cd)}</strong>
+                          <span className="hud-sub">
+                            Front {formatAeroCoeff(stats.cdFront)} · Rear {formatAeroCoeff(stats.cdRear)}
+                          </span>
+                        </div>
+                        <div className="hud-sep" />
+                        <div className={`hud-metric ${liftClass}`}>
+                          <span className="hud-k">VERTICAL Cl</span>
+                          <strong className="hud-v">{formatAeroCoeff(stats.cl, true)}</strong>
+                          <span className="hud-sub">
+                            {liftDir === 'Lift'
+                              ? '↑ Lift'
+                              : liftDir === 'Downforce'
+                                ? '↓ Downforce'
+                                : 'Neutral'}
+                          </span>
+                        </div>
+                        <div className="hud-sep" />
+                        <div className="hud-metric">
+                          <span className="hud-k">AIRSPEED</span>
+                          <strong className="hud-v">{formatSpeed(env.windSpeed, units, 1)}</strong>
+                          <span className="hud-sub">
+                            {rollingRoad ? 'Rolling road' : 'Fixed ground'}
+                          </span>
+                        </div>
+                      </>
+                    );
+                  })()
+                ) : (
                   <>
-                    <div className="hud-sep" />
-                    <div className="hud-metric hud-alert">
-                      <span className="hud-k">DEW RISK</span>
-                      <strong className="hud-v">{Math.round(stats.condensationPct)}%</strong>
+                    <div className="hud-metric">
+                      <span className="hud-k">INDOOR</span>
+                      <strong className="hud-v">{formatTemp(stats.avgTemp, units, 1)}</strong>
                     </div>
+                    <div className="hud-sep" />
+                    <div className="hud-metric">
+                      <span className="hud-k">HUMIDITY</span>
+                      <strong className="hud-v">{Math.round(stats.avgRh)}%</strong>
+                    </div>
+                    <div className="hud-sep" />
+                    <div className="hud-metric">
+                      <span className="hud-k">PEAK AIR</span>
+                      <strong className="hud-v">{formatSpeed(stats.maxSpeed, units, 1)}</strong>
+                    </div>
+                    <div className="hud-sep" />
+                    <div className="hud-metric">
+                      <span className="hud-k">COMFORT</span>
+                      <strong className="hud-v">{Math.round(stats.comfortPct)}%</strong>
+                    </div>
+                    {stats.condensationPct > 1.5 && (
+                      <>
+                        <div className="hud-sep" />
+                        <div className="hud-metric hud-alert">
+                          <span className="hud-k">DEW RISK</span>
+                          <strong className="hud-v">{Math.round(stats.condensationPct)}%</strong>
+                        </div>
+                      </>
+                    )}
                   </>
                 )}
               </div>
@@ -2984,12 +3249,25 @@ export function WindStudio() {
                 <div className="director-pill">{directorCaption}</div>
               )}
 
+              {/* Honest read-only 2D Cross-Section badge in wind-tunnel mode (desktop + mobile) */}
+              {windTunnel && showChrome && !cinemaMode && (
+                <span className="aero-badge" role="note" aria-label="2D cross-section wind tunnel">
+                  2D CROSS-SECTION
+                </span>
+              )}
+
               {/* Bottom-Left Scientific Color Scale Bar */}
               {showChrome && (
                 <div className="scale-bar" aria-label="Color scale legend">
                   <div className="scale-head">
                     <span>{legendSpec.title}</span>
-                    <span>{env.gravityMode ? 'Vertical Buoyancy' : 'Top-Down Plan'}</span>
+                    <span>
+                      {windTunnel
+                        ? '2D Wind Tunnel'
+                        : env.gravityMode
+                          ? 'Vertical Buoyancy'
+                          : 'Top-Down Plan'}
+                    </span>
                   </div>
                   <div className="scale-grad" style={{ background: legendSpec.grad }} />
                   <div className="scale-ticks">
@@ -3002,7 +3280,7 @@ export function WindStudio() {
 
               {/* Top-Right Live Hover Psychrometric Readout */}
               {!cinemaMode && hoverSample && !hoverSample.isSolid && (
-                <div className="hover-pill">
+                <div className={`hover-pill ${windTunnel ? 'hover-pill-below-badge' : ''}`}>
                   <span>
                     <b>{formatTemp(hoverSample.temp, units, 1)}</b>
                   </span>
@@ -3047,36 +3325,40 @@ export function WindStudio() {
                 >
                   Reset
                 </button>
-                <button
-                  type="button"
-                  className="play-btn"
-                  onClick={() =>
-                    setFixtures((prev) => {
-                      const anyOpen = prev.some((f) => f.kind === 'door' && f.openRatio > 0.5);
-                      return prev.map((f) =>
-                        f.kind === 'door' ? { ...f, openRatio: anyOpen ? 0 : 1 } : f
-                      );
-                    })
-                  }
-                  title="Toggle all doors (D)"
-                >
-                  Doors
-                </button>
-                <button
-                  type="button"
-                  className="play-btn"
-                  onClick={() =>
-                    setFixtures((prev) => {
-                      const anyOpen = prev.some((f) => f.kind === 'window' && f.openRatio > 0.5);
-                      return prev.map((f) =>
-                        f.kind === 'window' ? { ...f, openRatio: anyOpen ? 0 : 1 } : f
-                      );
-                    })
-                  }
-                  title="Toggle all windows (W)"
-                >
-                  Windows
-                </button>
+                {(!windTunnel || fixtures.some((f) => f.kind === 'door')) && (
+                  <button
+                    type="button"
+                    className="play-btn"
+                    onClick={() =>
+                      setFixtures((prev) => {
+                        const anyOpen = prev.some((f) => f.kind === 'door' && f.openRatio > 0.5);
+                        return prev.map((f) =>
+                          f.kind === 'door' ? { ...f, openRatio: anyOpen ? 0 : 1 } : f
+                        );
+                      })
+                    }
+                    title="Toggle all doors (D)"
+                  >
+                    Doors
+                  </button>
+                )}
+                {(!windTunnel || fixtures.some((f) => f.kind === 'window')) && (
+                  <button
+                    type="button"
+                    className="play-btn"
+                    onClick={() =>
+                      setFixtures((prev) => {
+                        const anyOpen = prev.some((f) => f.kind === 'window' && f.openRatio > 0.5);
+                        return prev.map((f) =>
+                          f.kind === 'window' ? { ...f, openRatio: anyOpen ? 0 : 1 } : f
+                        );
+                      })
+                    }
+                    title="Toggle all windows (W)"
+                  >
+                    Windows
+                  </button>
+                )}
                 <button
                   type="button"
                   className="play-btn"
@@ -3093,7 +3375,63 @@ export function WindStudio() {
         {/* Right Precision Inspector Panel */}
         {!cinemaMode && inspectorOpen && (
           <aside className="inspector" aria-label="Simulation controls">
-            {/* Selected Fixture Inspector */}
+            {/* Wind Tunnel Ground Boundary & Quick A/B Controls */}
+            {windTunnel && (
+              <section className="panel-sec" aria-label="Wind tunnel controls">
+                <div className="sec-head">
+                  <h2>Wind Tunnel</h2>
+                </div>
+                <div className="ctrl-stack">
+                  <div className="seg ground-seg" role="group" aria-label="Ground boundary">
+                    <button
+                      type="button"
+                      aria-pressed={rollingRoad}
+                      onClick={() => setRollingRoad(true)}
+                    >
+                      Rolling Road
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={!rollingRoad}
+                      onClick={() => setRollingRoad(false)}
+                    >
+                      Fixed Ground
+                    </button>
+                  </div>
+                  <p className="hint">
+                    {rollingRoad
+                      ? 'Ground belt matches tunnel airspeed.'
+                      : 'Stationary floor slows underbody air.'}
+                  </p>
+                  <div className="row-btns wt-presets">
+                    <button
+                      type="button"
+                      className={`btn sm ${presetId === 'roof-box-fwd' ? 'active-chip' : ''}`}
+                      onClick={() => loadPreset('roof-box-fwd')}
+                    >
+                      Box Forward
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn sm ${presetId === 'roof-box-bwd' ? 'active-chip' : ''}`}
+                      onClick={() => loadPreset('roof-box-bwd')}
+                    >
+                      Box Backwards
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn sm ${presetId === 'rear-wing-downforce' ? 'active-chip' : ''}`}
+                      onClick={() => loadPreset('rear-wing-downforce')}
+                    >
+                      Car Wing
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {/* Selected Fixture Inspector (hidden on clean wind-tunnel presets until a fixture is placed) */}
+            {(!windTunnel || selectedFixture !== null || fixtures.length > 0) && (
             <section className="panel-sec">
               <div className="sec-head">
                 <h2>{selectedFixture ? selectedFixture.label : 'Fixture Inspector'}</h2>
@@ -3418,44 +3756,74 @@ export function WindStudio() {
                 </div>
               )}
             </section>
+            )}
 
-            {/* Outdoor Weather & Interactive Wind Compass */}
+            {/* Outdoor Weather / Tunnel Airflow */}
             <section className="panel-sec">
               <div className="sec-head">
-                <h2>Outdoor Weather</h2>
+                <h2>{windTunnel ? 'Tunnel Airflow' : 'Outdoor Weather'}</h2>
               </div>
 
-              <div className="weather-chips">
-                {WEATHER_PRESETS.map((wp) => (
-                  <button
-                    key={wp.id}
-                    type="button"
-                    className="btn sm"
-                    onClick={() =>
-                      setEnv((prev) => ({
-                        ...prev,
-                        outdoorTemp: wp.outdoorTemp,
-                        outdoorRh: wp.outdoorRh,
-                        windSpeed: wp.windSpeed,
-                        windAngle: wp.windAngle,
-                      }))
-                    }
-                  >
-                    {wp.name}
-                  </button>
-                ))}
-              </div>
+              {windTunnel ? (
+                <div className="weather-chips">
+                  {[
+                    { label: 'City 6 m/s', speed: 6 },
+                    { label: 'Cruise 12 m/s', speed: 12 },
+                    { label: 'Max 15 m/s', speed: 15 },
+                  ].map((tp) => (
+                    <button
+                      key={tp.label}
+                      type="button"
+                      className={`btn sm ${Math.abs(env.windSpeed - tp.speed) < 0.3 ? 'active-chip' : ''}`}
+                      onClick={() =>
+                        setEnv((prev) => ({
+                          ...prev,
+                          windSpeed: tp.speed,
+                          windAngle: 0,
+                        }))
+                      }
+                    >
+                      {tp.label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <>
+                  <div className="weather-chips">
+                    {WEATHER_PRESETS.map((wp) => (
+                      <button
+                        key={wp.id}
+                        type="button"
+                        className="btn sm"
+                        onClick={() =>
+                          setEnv((prev) => ({
+                            ...prev,
+                            outdoorTemp: wp.outdoorTemp,
+                            outdoorRh: wp.outdoorRh,
+                            windSpeed: wp.windSpeed,
+                            windAngle: wp.windAngle,
+                          }))
+                        }
+                      >
+                        {wp.name}
+                      </button>
+                    ))}
+                  </div>
 
-              <WindCompass
-                angle={env.windAngle}
-                speed={env.windSpeed}
-                units={units}
-                onChangeAngle={(windAngle) => setEnv((prev) => ({ ...prev, windAngle }))}
-              />
+                  <WindCompass
+                    angle={env.windAngle}
+                    speed={env.windSpeed}
+                    units={units}
+                    onChangeAngle={(windAngle) => setEnv((prev) => ({ ...prev, windAngle }))}
+                  />
+                </>
+              )}
 
               <div className="ctrl-stack">
                 <label className="ctrl-row">
-                  <span>Wind Speed ({formatSpeed(env.windSpeed, units, 1)})</span>
+                  <span>
+                    {windTunnel ? 'Tunnel Airspeed' : 'Wind Speed'} ({formatSpeed(env.windSpeed, units, 1)})
+                  </span>
                   <input
                     type="range"
                     min={0}
@@ -3468,40 +3836,44 @@ export function WindStudio() {
                   />
                 </label>
 
-                <label className="ctrl-row">
-                  <span>Outdoor Temp ({formatTempShort(env.outdoorTemp, units)})</span>
-                  <input
-                    type="range"
-                    min={-12}
-                    max={44}
-                    step={1}
-                    value={env.outdoorTemp}
-                    onChange={(e) =>
-                      setEnv((prev) => ({ ...prev, outdoorTemp: parseFloat(e.target.value) }))
-                    }
-                  />
-                </label>
+                {!windTunnel && (
+                  <>
+                    <label className="ctrl-row">
+                      <span>Outdoor Temp ({formatTempShort(env.outdoorTemp, units)})</span>
+                      <input
+                        type="range"
+                        min={-12}
+                        max={44}
+                        step={1}
+                        value={env.outdoorTemp}
+                        onChange={(e) =>
+                          setEnv((prev) => ({ ...prev, outdoorTemp: parseFloat(e.target.value) }))
+                        }
+                      />
+                    </label>
 
-                <label className="ctrl-row">
-                  <span>Outdoor Humidity ({Math.round(env.outdoorRh)}%)</span>
-                  <input
-                    type="range"
-                    min={15}
-                    max={98}
-                    step={1}
-                    value={env.outdoorRh}
-                    onChange={(e) =>
-                      setEnv((prev) => ({ ...prev, outdoorRh: parseFloat(e.target.value) }))
-                    }
-                  />
-                </label>
+                    <label className="ctrl-row">
+                      <span>Outdoor Humidity ({Math.round(env.outdoorRh)}%)</span>
+                      <input
+                        type="range"
+                        min={15}
+                        max={98}
+                        step={1}
+                        value={env.outdoorRh}
+                        onChange={(e) =>
+                          setEnv((prev) => ({ ...prev, outdoorRh: parseFloat(e.target.value) }))
+                        }
+                      />
+                    </label>
+                  </>
+                )}
               </div>
             </section>
 
-            {/* Live Room Probes & Sparklines */}
+            {/* Live Room / Tunnel Probes & Sparklines */}
             <section className="panel-sec">
               <div className="sec-head">
-                <h2>Room Probes</h2>
+                <h2>{windTunnel ? 'Tunnel Probes' : 'Room Probes'}</h2>
                 <button type="button" className="btn sm" onClick={() => setTool('probe')}>
                   + Pin
                 </button>
@@ -3510,6 +3882,8 @@ export function WindStudio() {
                 probes={probes}
                 samples={probeSamples}
                 units={units}
+                windTunnel={windTunnel}
+                maxSpeedRef={Math.max(5, env.windSpeed * 1.45)}
                 onRemove={(id) => setProbes((prev) => prev.filter((p) => p.id !== id))}
               />
             </section>

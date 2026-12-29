@@ -42,16 +42,21 @@ describe('Wind helpers and presets', () => {
       'freezer-duel-9x16',
       'air-curtain-9x16',
       'pantheon-oculus',
+      'roof-box-fwd',
+      'roof-box-bwd',
+      'rear-wing-downforce',
     ]) {
       expect(ids.has(expectedId)).toBe(true);
     }
 
     const physicsScenes = PRESET_SCENES.filter((s) => s.category === 'physics');
-    expect(physicsScenes.length).toBeGreaterThanOrEqual(12);
+    expect(physicsScenes.length).toBeGreaterThanOrEqual(15);
 
     for (const scene of PRESET_SCENES) {
       expect(scene.walls.length).toBeGreaterThanOrEqual(4);
-      expect(scene.fixtures.length).toBeGreaterThanOrEqual(3);
+      if (!scene.windTunnel) {
+        expect(scene.fixtures.length).toBeGreaterThanOrEqual(3);
+      }
       expect(scene.probes.length).toBeGreaterThanOrEqual(2);
       expect(scene.env.domainWidthM).toBeGreaterThan(5);
       expect(scene.env.windSpeed).toBeGreaterThanOrEqual(0);

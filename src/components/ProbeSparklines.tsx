@@ -8,6 +8,8 @@ interface ProbeSparklinesProps {
   probes: SensorProbe[];
   samples: Map<number, PointSample>;
   units?: UnitSystem;
+  windTunnel?: boolean;
+  maxSpeedRef?: number;
   onRemove: (id: number) => void;
 }
 
@@ -28,12 +30,16 @@ export function ProbeSparklines({
   probes,
   samples,
   units = 'metric',
+  windTunnel = false,
+  maxSpeedRef = 18,
   onRemove,
 }: ProbeSparklinesProps) {
   if (probes.length === 0) {
     return (
       <p className="hint">
-        Select the <b>Probe</b> tool and click any room to track live temperature, humidity, and airflow curves.
+        {windTunnel
+          ? 'Select the Probe tool and click anywhere in the tunnel to track live airspeed curves.'
+          : 'Select the Probe tool and click any room to track live temperature, humidity, and airflow curves.'}
       </p>
     );
   }
@@ -44,6 +50,7 @@ export function ProbeSparklines({
         const s = samples.get(p.id);
         const tempPath = buildPath(p.historyTemp, 118, 28, 10, 36);
         const rhPath = buildPath(p.historyRh, 118, 28, 15, 95);
+        const speedPath = buildPath(p.historySpeed, 118, 28, 0, Math.max(4, maxSpeedRef));
         return (
           <div key={p.id} className="probe-card">
             <div className="probe-head">
@@ -61,19 +68,37 @@ export function ProbeSparklines({
                 ×
               </button>
             </div>
-            <div className="probe-metrics">
-              <span className="m-temp">{s ? formatTemp(s.temp, units, 1) : '—'}</span>
-              <span className="m-rh">{s ? `${Math.round(s.rh)}%` : '—'}</span>
-              <span className="m-spd">{s ? formatSpeed(s.speed, units, 2) : '—'}</span>
-            </div>
-            <svg className="spark-svg" width="118" height="28" viewBox="0 0 118 28" aria-hidden="true">
-              {rhPath && (
-                <path d={rhPath} fill="none" stroke="#38BDF8" strokeWidth="1.4" opacity="0.7" />
-              )}
-              {tempPath && (
-                <path d={tempPath} fill="none" stroke="#EA580C" strokeWidth="1.7" />
-              )}
-            </svg>
+            {windTunnel ? (
+              <>
+                <div className="probe-metrics">
+                  <span className="m-temp">{s ? formatSpeed(s.speed, units, 1) : '—'}</span>
+                  <span className="m-spd">
+                    {s ? `Vx ${formatSpeed(s.u, units, 1)}` : '—'}
+                  </span>
+                </div>
+                <svg className="spark-svg" width="118" height="28" viewBox="0 0 118 28" aria-hidden="true">
+                  {speedPath && (
+                    <path d={speedPath} fill="none" stroke="#C42C61" strokeWidth="1.8" />
+                  )}
+                </svg>
+              </>
+            ) : (
+              <>
+                <div className="probe-metrics">
+                  <span className="m-temp">{s ? formatTemp(s.temp, units, 1) : '—'}</span>
+                  <span className="m-rh">{s ? `${Math.round(s.rh)}%` : '—'}</span>
+                  <span className="m-spd">{s ? formatSpeed(s.speed, units, 2) : '—'}</span>
+                </div>
+                <svg className="spark-svg" width="118" height="28" viewBox="0 0 118 28" aria-hidden="true">
+                  {rhPath && (
+                    <path d={rhPath} fill="none" stroke="#38BDF8" strokeWidth="1.4" opacity="0.7" />
+                  )}
+                  {tempPath && (
+                    <path d={tempPath} fill="none" stroke="#EA580C" strokeWidth="1.7" />
+                  )}
+                </svg>
+              </>
+            )}
           </div>
         );
       })}

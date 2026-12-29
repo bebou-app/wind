@@ -28,6 +28,10 @@ interface RawWindEngine {
   clear_walls(): void;
   set_solid_ground_y(y: number): void;
   set_solid_ceiling_y?(y: number): void;
+  set_moving_ground?(enabled: boolean): void;
+  set_moving_ground_speed?(speed_ms: number): void;
+  preserve_air_gap?(min_gap_cells: number, max_bridge_width_cells: number): number;
+  measure_air_gap_cells?(): number;
   paint_wall_segment(
     x0: number,
     y0: number,
@@ -143,6 +147,43 @@ export function packFixtures(fixtures: Fixture[]): Float32Array {
   return arr;
 }
 
+export function parseStatsBuffer(
+  s: Float32Array | ArrayLike<number>,
+  len: number = s.length
+): SimStats {
+  const read = (idx: number): number => {
+    if (idx >= len) return 0;
+    const v = s[idx];
+    return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+  };
+  return {
+    avgTemp: read(0),
+    minTemp: read(1),
+    maxTemp: read(2),
+    avgRh: read(3),
+    maxRh: read(4),
+    avgSpeed: read(5),
+    maxSpeed: read(6),
+    comfortPct: read(7),
+    condensationPct: read(8),
+    simTime: read(9),
+    indoorCells: read(10),
+    avgDewPoint: read(11),
+    moldRiskPct: read(12),
+    stagnantPct: read(13),
+    smokeAvg: read(14),
+    wakeDragProxy: read(15),
+    cd: read(16),
+    cdFront: read(17),
+    cdRear: read(18),
+    cl: read(19),
+    forceX: read(20),
+    forceY: read(21),
+    minAirGapCells: read(22),
+    movingGroundSpeed: read(23),
+  };
+}
+
 export class WindEngineClient {
   private raw: RawWindEngine;
   private memory: WebAssembly.Memory;
@@ -191,6 +232,33 @@ export class WindEngineClient {
     if (typeof this.raw.set_solid_ceiling_y === 'function') {
       this.raw.set_solid_ceiling_y(clamped);
     }
+  }
+
+  setMovingGround(enabled: boolean): void {
+    if (typeof this.raw.set_moving_ground === 'function') {
+      this.raw.set_moving_ground(Boolean(enabled));
+    }
+  }
+
+  setMovingGroundSpeed(speedMs: number): void {
+    const safe = Number.isFinite(speedMs) ? speedMs : 0;
+    if (typeof this.raw.set_moving_ground_speed === 'function') {
+      this.raw.set_moving_ground_speed(safe);
+    }
+  }
+
+  preserveAirGap(minGapCells = 3, maxBridgeWidthCells = 4): number {
+    if (typeof this.raw.preserve_air_gap === 'function') {
+      return this.raw.preserve_air_gap(minGapCells, maxBridgeWidthCells);
+    }
+    return 0;
+  }
+
+  measureAirGapCells(): number {
+    if (typeof this.raw.measure_air_gap_cells === 'function') {
+      return this.raw.measure_air_gap_cells();
+    }
+    return 0;
   }
 
   paintWallSegment(
@@ -307,24 +375,7 @@ export class WindEngineClient {
   readStats(): SimStats {
     const len = this.raw.stats_len();
     const s = new Float32Array(this.memory.buffer, this.raw.stats_ptr(), len);
-    return {
-      avgTemp: s[0],
-      minTemp: s[1],
-      maxTemp: s[2],
-      avgRh: s[3],
-      maxRh: s[4],
-      avgSpeed: s[5],
-      maxSpeed: s[6],
-      comfortPct: s[7],
-      condensationPct: s[8],
-      simTime: s[9],
-      indoorCells: s[10],
-      avgDewPoint: s[11],
-      moldRiskPct: len > 12 ? s[12] : 0,
-      stagnantPct: len > 13 ? s[13] : 0,
-      smokeAvg: len > 14 ? s[14] : 0,
-      wakeDragProxy: len > 15 ? s[15] : 0,
-    };
+    return parseStatsBuffer(s, len);
   }
 
   samplePoint(nxPos: number, nyPos: number): PointSample {

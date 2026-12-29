@@ -247,6 +247,22 @@ export interface SimStats {
   stagnantPct: number;
   smokeAvg: number;
   wakeDragProxy: number;
+  /** Total integrated pressure drag coefficient (cdFront + cdRear) */
+  cd: number;
+  /** Windward front stagnation contribution to Cd */
+  cdFront: number;
+  /** Leeward rear wake suction contribution to Cd */
+  cdRear: number;
+  /** Vertical lift/downforce coefficient (+ upward lift, - downforce) */
+  cl: number;
+  /** Net streamwise drag force per unit span (N/m) */
+  forceX: number;
+  /** Net vertical force per unit span (N/m; + lift, - downforce) */
+  forceY: number;
+  /** Measured minimum open vertical air-gap channel height in grid cells */
+  minAirGapCells: number;
+  /** Effective tangential rolling-road ground speed (m/s; 0 when stationary) */
+  movingGroundSpeed: number;
 }
 
 export interface PointSample {
@@ -286,6 +302,22 @@ export interface SceneDecor {
   flip?: boolean;
 }
 
+export interface WheelAnchor {
+  /** Normalized wheel center X [0..1] */
+  cx: number;
+  /** Normalized wheel center Y [0..1] */
+  cy: number;
+  /** Normalized wheel radius relative to canvas height [0..1] */
+  r: number;
+}
+
+export interface ForceAnchor {
+  /** Normalized aerodynamic force arrow anchor X [0..1] */
+  x: number;
+  /** Normalized aerodynamic force arrow anchor Y [0..1] */
+  y: number;
+}
+
 export interface PresetScene {
   id: string;
   name: string;
@@ -294,6 +326,11 @@ export interface PresetScene {
   aspect?: DomainAspect;
   solidGroundY?: number;
   solidCeilingY?: number;
+  windTunnel?: boolean;
+  rollingRoad?: boolean;
+  preserveAirGapCells?: number;
+  wheels?: WheelAnchor[];
+  forceAnchor?: ForceAnchor;
   env: EnvSettings;
   defaultView: ViewMode;
   walls: WallSegment[];
@@ -329,6 +366,11 @@ export interface SerializedScene {
   aspect?: DomainAspect;
   solidGroundY?: number;
   solidCeilingY?: number;
+  windTunnel?: boolean;
+  rollingRoad?: boolean;
+  preserveAirGapCells?: number;
+  wheels?: WheelAnchor[];
+  forceAnchor?: ForceAnchor;
   env: EnvSettings;
   walls: WallSegment[];
   fixtures: Fixture[];

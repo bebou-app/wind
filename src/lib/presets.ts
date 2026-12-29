@@ -49,6 +49,69 @@ const CAR_SILHOUETTE_WALLS: WallSegment[] = [
   { x0: 0.76, y0: 0.37, x1: 0.76, y1: 0.63, thickness: 2.6 },
 ];
 
+/**
+ * Side-profile wagon/SUV silhouette for 2D wind-tunnel cross-section tests (facing West/left).
+ * Cabin roof sits at y=0.545 (top solid edge ~0.535 at 240x150), leaving >= 5 open cells
+ * below roof-mounted accessories placed at y <= 0.482, and ~6 open underbody cells above solidGroundY=0.80.
+ */
+const WIND_TUNNEL_CAR_WALLS: WallSegment[] = [
+  // Front bumper, hood, windshield, flat cabin roof, rear hatch, flat underbody belly
+  { x0: 0.24, y0: 0.748, x1: 0.24, y1: 0.675, thickness: 1.5 },
+  { x0: 0.24, y0: 0.675, x1: 0.265, y1: 0.638, thickness: 1.5 },
+  { x0: 0.265, y0: 0.638, x1: 0.365, y1: 0.625, thickness: 1.5 },
+  { x0: 0.365, y0: 0.625, x1: 0.425, y1: 0.545, thickness: 1.5 },
+  { x0: 0.425, y0: 0.545, x1: 0.625, y1: 0.545, thickness: 1.5 },
+  { x0: 0.625, y0: 0.545, x1: 0.678, y1: 0.632, thickness: 1.5 },
+  { x0: 0.678, y0: 0.632, x1: 0.682, y1: 0.748, thickness: 1.5 },
+  { x0: 0.24, y0: 0.748, x1: 0.682, y1: 0.748, thickness: 1.5 },
+  // Solid interior core fill (prevents hollow-cavity pressure artifacts; stays strictly inside outer hull)
+  { x0: 0.258, y0: 0.70, x1: 0.664, y1: 0.70, thickness: 6.4 },
+  { x0: 0.268, y0: 0.66, x1: 0.662, y1: 0.66, thickness: 5.6 },
+  { x0: 0.388, y0: 0.626, x1: 0.43, y1: 0.585, thickness: 4.2 },
+  { x0: 0.425, y0: 0.594, x1: 0.622, y1: 0.594, thickness: 6.2 },
+  { x0: 0.618, y0: 0.585, x1: 0.658, y1: 0.628, thickness: 4.2 },
+];
+
+const ROOF_BOX_FORWARD_WALLS: WallSegment[] = [
+  // Sleek aerodynamic nose facing left, tapered tail facing right; bottom y=0.478 preserves >= 6-cell air gap
+  { x0: 0.425, y0: 0.478, x1: 0.468, y1: 0.434, thickness: 1.4 },
+  { x0: 0.468, y0: 0.434, x1: 0.525, y1: 0.414, thickness: 1.4 },
+  { x0: 0.525, y0: 0.414, x1: 0.585, y1: 0.432, thickness: 1.4 },
+  { x0: 0.585, y0: 0.432, x1: 0.635, y1: 0.474, thickness: 1.4 },
+  { x0: 0.425, y0: 0.478, x1: 0.635, y1: 0.478, thickness: 1.4 },
+  // Solid interior fill strictly inside roof box outline (zero hollow cavity, never encroaches air gap)
+  { x0: 0.448, y0: 0.466, x1: 0.472, y1: 0.452, thickness: 2.2 },
+  { x0: 0.468, y0: 0.448, x1: 0.585, y1: 0.45, thickness: 4.0 },
+  { x0: 0.582, y0: 0.452, x1: 0.614, y1: 0.468, thickness: 2.0 },
+];
+
+const ROOF_BOX_BACKWARDS_WALLS: WallSegment[] = [
+  // Blunt tall front facing into the wind, sloping down toward the tail; identical >= 6-cell roof air gap
+  { x0: 0.425, y0: 0.478, x1: 0.428, y1: 0.414, thickness: 1.4 },
+  { x0: 0.428, y0: 0.414, x1: 0.492, y1: 0.412, thickness: 1.4 },
+  { x0: 0.492, y0: 0.412, x1: 0.568, y1: 0.434, thickness: 1.4 },
+  { x0: 0.568, y0: 0.434, x1: 0.635, y1: 0.474, thickness: 1.4 },
+  { x0: 0.425, y0: 0.478, x1: 0.635, y1: 0.478, thickness: 1.4 },
+  // Solid interior fill strictly inside roof box outline (zero hollow cavity, never encroaches air gap)
+  { x0: 0.444, y0: 0.446, x1: 0.562, y1: 0.452, thickness: 4.0 },
+  { x0: 0.562, y0: 0.454, x1: 0.614, y1: 0.468, thickness: 2.0 },
+];
+
+const INVERTED_WING_WALLS: WallSegment[] = [
+  // Inverted cambered motorsport wing: high-pressure top deck, curved Venturi underside -> strong downforce
+  { x0: 0.30, y0: 0.525, x1: 0.39, y1: 0.495, thickness: 1.5 },
+  { x0: 0.39, y0: 0.495, x1: 0.54, y1: 0.455, thickness: 1.5 },
+  { x0: 0.54, y0: 0.455, x1: 0.68, y1: 0.395, thickness: 1.5 },
+  { x0: 0.30, y0: 0.525, x1: 0.38, y1: 0.575, thickness: 1.5 },
+  { x0: 0.38, y0: 0.575, x1: 0.52, y1: 0.555, thickness: 1.5 },
+  { x0: 0.52, y0: 0.555, x1: 0.68, y1: 0.412, thickness: 1.5 },
+  // Solid wing core fill (100% sealed, zero internal hollow cavities)
+  { x0: 0.335, y0: 0.535, x1: 0.515, y1: 0.495, thickness: 5.0 },
+  { x0: 0.38, y0: 0.548, x1: 0.53, y1: 0.522, thickness: 5.0 },
+  { x0: 0.49, y0: 0.512, x1: 0.645, y1: 0.43, thickness: 4.4 },
+  { x0: 0.54, y0: 0.495, x1: 0.655, y1: 0.422, thickness: 3.6 },
+];
+
 export const WEATHER_PRESETS: WeatherPreset[] = [
   {
     id: 'summer',
@@ -2446,5 +2509,109 @@ export const PRESET_SCENES: PresetScene[] = [
       { name: 'COFFERED DOME', x: 0.5, y: 0.36 },
       { name: 'ROTUNDA', x: 0.5, y: 0.64 },
     ],
+  },
+  {
+    id: 'roof-box-fwd',
+    name: 'Roof Box (Forward)',
+    subtitle: '2D wind tunnel with open crossbar air-gap, rolling road, and integrated Cd/Cl',
+    category: 'physics',
+    solidGroundY: 0.8,
+    windTunnel: true,
+    rollingRoad: true,
+    preserveAirGapCells: 4,
+    wheels: [
+      { cx: 0.335, cy: 0.752, r: 0.048 },
+      { cx: 0.595, cy: 0.752, r: 0.048 },
+    ],
+    forceAnchor: { x: 0.525, y: 0.27 },
+    defaultView: 'airflow',
+    env: {
+      domainWidthM: 12,
+      outdoorTemp: 20,
+      outdoorRh: 45,
+      windSpeed: 12.0,
+      windAngle: 0,
+      vorticity: 1.65,
+      insulation: 0.85,
+      gravityMode: false,
+      thermalSpeed: 1.0,
+      indoorInitTemp: 20,
+      indoorInitRh: 45,
+    },
+    walls: [...WIND_TUNNEL_CAR_WALLS, ...ROOF_BOX_FORWARD_WALLS],
+    fixtures: [],
+    probes: [
+      { id: 1, label: 'Nose', x: 0.19, y: 0.67 },
+      { id: 2, label: 'Wake', x: 0.77, y: 0.62 },
+    ],
+    rooms: [],
+  },
+  {
+    id: 'roof-box-bwd',
+    name: 'Roof Box (Backwards)',
+    subtitle: 'Reversed blunt-nose roof box with open crossbar gap: higher front stagnation and wake drag',
+    category: 'physics',
+    solidGroundY: 0.8,
+    windTunnel: true,
+    rollingRoad: true,
+    preserveAirGapCells: 4,
+    wheels: [
+      { cx: 0.335, cy: 0.752, r: 0.048 },
+      { cx: 0.595, cy: 0.752, r: 0.048 },
+    ],
+    forceAnchor: { x: 0.525, y: 0.27 },
+    defaultView: 'airflow',
+    env: {
+      domainWidthM: 12,
+      outdoorTemp: 20,
+      outdoorRh: 45,
+      windSpeed: 12.0,
+      windAngle: 0,
+      vorticity: 1.65,
+      insulation: 0.85,
+      gravityMode: false,
+      thermalSpeed: 1.0,
+      indoorInitTemp: 20,
+      indoorInitRh: 45,
+    },
+    walls: [...WIND_TUNNEL_CAR_WALLS, ...ROOF_BOX_BACKWARDS_WALLS],
+    fixtures: [],
+    probes: [
+      { id: 1, label: 'Nose', x: 0.19, y: 0.67 },
+      { id: 2, label: 'Wake', x: 0.77, y: 0.62 },
+    ],
+    rooms: [],
+  },
+  {
+    id: 'rear-wing-downforce',
+    name: 'Car Wing (Downforce)',
+    subtitle: 'Inverted cambered airfoil in 2D wind tunnel generating net negative lift (downforce)',
+    category: 'physics',
+    solidGroundY: 0.86,
+    windTunnel: true,
+    rollingRoad: true,
+    forceAnchor: { x: 0.49, y: 0.27 },
+    defaultView: 'airflow',
+    env: {
+      domainWidthM: 10,
+      outdoorTemp: 20,
+      outdoorRh: 45,
+      windSpeed: 13.5,
+      windAngle: 0,
+      vorticity: 1.55,
+      insulation: 0.85,
+      gravityMode: false,
+      thermalSpeed: 1.0,
+      indoorInitTemp: 20,
+      indoorInitRh: 45,
+    },
+    walls: INVERTED_WING_WALLS,
+    fixtures: [],
+    probes: [
+      { id: 1, label: 'Upwind', x: 0.18, y: 0.52 },
+      { id: 2, label: 'Underwing', x: 0.48, y: 0.66 },
+      { id: 3, label: 'Wake', x: 0.79, y: 0.47 },
+    ],
+    rooms: [],
   },
 ];

@@ -77,6 +77,32 @@ impl WindEngine {
         self.solver.pack_gpu_fields();
     }
 
+    pub fn set_moving_ground(&mut self, enabled: bool) {
+        self.solver.set_moving_ground(enabled);
+        self.solver.pack_gpu_fields();
+    }
+
+    pub fn set_moving_ground_speed(&mut self, speed_ms: f32) {
+        self.solver.set_moving_ground_speed(speed_ms);
+        self.solver.pack_gpu_fields();
+    }
+
+    pub fn effective_ground_speed(&self) -> f32 {
+        self.solver.effective_ground_speed()
+    }
+
+    pub fn preserve_air_gap(&mut self, min_gap_cells: usize, max_bridge_width_cells: usize) -> usize {
+        let gap = self
+            .solver
+            .preserve_air_gap(min_gap_cells, max_bridge_width_cells);
+        self.solver.pack_gpu_fields();
+        gap
+    }
+
+    pub fn measure_air_gap_cells(&self) -> usize {
+        self.solver.measure_air_gap().min_gap_cells
+    }
+
     pub fn paint_wall_segment(
         &mut self,
         x0: f32,
